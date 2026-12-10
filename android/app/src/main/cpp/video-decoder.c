@@ -165,6 +165,21 @@ static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *de
 		ChiakiErrorCode err = start_decoder_locked(decoder, decoder->window);
 		if(err != CHIAKI_ERR_SUCCESS)
 			CHIAKI_LOGE(decoder->log, "Fail-open decoder restart failed");
+		else
+		{
+			// Belt and braces: make sure the restarted codec is
+			// really rendering to the display window, even if the
+			// configure-time surface association was somehow stale.
+			// A black screen after fail-open was seen on 2026-12-10
+			// with no error logged, so this also proves in the log
+			// that the restart reached the display. Harmless if
+			// the surface was already set.
+			media_status_t sr = AMediaCodec_setOutputSurface(decoder->codec, decoder->window);
+			if(sr != AMEDIA_OK)
+				CHIAKI_LOGE(decoder->log, "Fail-open setOutputSurface failed: %d", (int)sr);
+			else
+				CHIAKI_LOGI(decoder->log, "Fail-open decoder restarted on display surface");
+		}
 	}
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 }
@@ -282,7 +297,9 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 			return;
 		}
 #endif
-		AMediaCodec_setOutputSurface(decoder->codec, new_window);
+		media_status_t sr = AMediaCodec_setOutputSurface(decoder->codec, new_window);
+		if(sr != AMEDIA_OK)
+			CHIAKI_LOGE(decoder->log, "AMediaCodec_setOutputSurface() failed: %d", (int)sr);
 		ANativeWindow_release(decoder->window);
 		decoder->window = new_window;
 #else
@@ -536,6 +553,13 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 						android_chiaki_video_decoder_fail_open(decoder);
 						break;
 					}
+					// Prove in the session log that frame generation
+					// is actually presenting frames (first frame, then
+					// every 300). If the screen is black but this
+					// line is here, the picture path past the bridge
+					// is the problem, not the bridge itself.
+					if(decoder->frame_sequence == 1 || decoder->frame_sequence % 300 == 0)
+						CHIAKI_LOGI(decoder->log, "Frame generation presenting frames (frame %llu)", (unsigned long long)decoder->frame_sequence);
 				}
 				else
 				{
