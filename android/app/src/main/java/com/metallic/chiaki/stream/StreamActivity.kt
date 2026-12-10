@@ -304,9 +304,9 @@ class StreamActivity : AppCompatActivity()
 								finish()
 							}
 							.create()
-							dialogContents = StreamQuitDialog
-							dialog.show()
-						}
+						dialogContents = StreamQuitDialog
+						dialog.show()
+					}
 					else
 						finish()
 				}
@@ -325,8 +325,8 @@ class StreamActivity : AppCompatActivity()
 						}
 						.setNegativeButton(R.string.action_quit_session) { _, _ -> }
 						.create()
-						dialogContents = CreateErrorDialog
-						dialog.show()
+					dialogContents = CreateErrorDialog
+					dialog.show()
 				}
 			}
 
@@ -348,7 +348,7 @@ class StreamActivity : AppCompatActivity()
 						.setView(view)
 						.setPositiveButton(R.string.action_login_pin_connect) { _, _ ->
 							dialog = null
-								viewModel.session.setLoginPin(pinEditText.text.toString())
+							viewModel.session.setLoginPin(pinEditText.text.toString())
 						}
 						.setOnCancelListener {
 							dialog = null
@@ -359,8 +359,8 @@ class StreamActivity : AppCompatActivity()
 							finish()
 						}
 						.create()
-						dialogContents = PinRequestDialog
-						dialog.show()
+					dialogContents = PinRequestDialog
+					dialog.show()
 				}
 			}
 			else ->{}
