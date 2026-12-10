@@ -1,0 +1,64 @@
+# Build chiaki-ng Android APK on GitHub Actions (stock build, no ZeroFG yet)
+#
+# Purpose: prove the cloud build works BEFORE any frame-generation code
+# exists. This builds the unmodified chiaki-ng Android app (debug APK).
+# It was prepared from the repo's own build files and has NOT been run.
+# Expected first-run fixes: external-project builds, oboe prefab,
+# NDK/SDK licence acceptance, Gradle plugin downloads.
+#
+# How Ashton uses it (phone-only, in his browser):
+#   1. Fork streetpea/chiaki-ng on GitHub.
+#   2. Add this file as .github/workflows/android.yml in the fork.
+#   3. Actions tab -> "Build Android APK" -> Run workflow.
+#   4. Download the APK artifact, install on the S25+, test stock Chiaki.
+#
+# Release signing is intentionally NOT included: it needs a keystore and
+# secrets (see android/app/build.gradle: chiakiKeystore). Debug APK is
+# sideloadable without it.
+
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android/**'
+      - 'lib/**'
+      - 'CMakeLists.txt'
+
+jobs:
+  build-android:
+    name: Build Android debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages and NDK 28.2.13676358
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          yes | sdkmanager --licenses
+
+      - name: Build debug APK
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: chiaki-ng-android-debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
