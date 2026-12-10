@@ -26,7 +26,11 @@ android {
 
     defaultConfig {
         applicationId "com.metallic.chiaki"
-        minSdk 24
+        // Frame generation needs Android 8.0 (API 26): AHardwareBuffer_release
+        // and AHARDWAREBUFFER_FORMAT_YCbCr_420_888 were introduced in API 26,
+        // and the frame-gen toggle already refuses below API 26. Raised from
+        // 24 so the NDK does not error on those symbols in zerofg_bridge.cc.
+        minSdk 26
         targetSdk 35
         versionCode 12
         versionName chiakiVersion
