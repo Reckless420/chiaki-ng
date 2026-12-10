@@ -94,6 +94,14 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getBoolean(logVerboseKey, false)
 		set(value) { sharedPreferences.edit().putBoolean(logVerboseKey, value).apply() }
 
+	// Frame generation (ZeroFG bridge). Default off: the stock path is
+	// the safe default, and frame-gen is experimental. Takes effect on
+	// the next connect (StreamSession applies it before setSurface).
+	val frameGenerationEnabledKey get() = resources.getString(R.string.preferences_frame_generation_enabled_key)
+	var frameGenerationEnabled
+		get() = sharedPreferences.getBoolean(frameGenerationEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(frameGenerationEnabledKey, value).apply() }
+
 	val swapCrossMoonKey get() = resources.getString(R.string.preferences_swap_cross_moon_key)
 	var swapCrossMoon
 		get() = sharedPreferences.getBoolean(swapCrossMoonKey, false)
