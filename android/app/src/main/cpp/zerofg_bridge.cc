@@ -40,6 +40,8 @@
 
 #include "zerofg_bridge.h"
 
+#include <zerofg/zerofg.h>
+
 #include <android/log.h>
 #include <vulkan/vulkan_android.h>
 
