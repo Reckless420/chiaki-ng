@@ -474,7 +474,19 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     VkPhysicalDeviceFeatures2 supported2 = {};
     supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     supported2.pNext = &supported13;
-    vkGetPhysicalDeviceFeatures2(b->physical_device, &supported2);
+    // On Android the Vulkan loader only exports 1.0 entry points
+    // directly; 1.1+ functions must be loaded via
+    // vkGetInstanceProcAddr (linking them directly fails with
+    // "undefined symbol" in runs #28/#29).
+    PFN_vkGetPhysicalDeviceFeatures2 pfn_get_features2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceFeatures2"));
+    if(!pfn_get_features2)
+    {
+        ZFG_LOGE("vkGetPhysicalDeviceFeatures2 not available");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+    pfn_get_features2(b->physical_device, &supported2);
     if (!supported13.synchronization2 || !supported2.features.shaderStorageImageExtendedFormats) {
         ZFG_LOGE("device lacks synchronization2 or shaderStorageImageExtendedFormats");
         return ZerofgBridgeStatus::kUnsupported;
@@ -564,7 +576,14 @@ static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
     VkPhysicalDeviceProperties2 props2 = {};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &subgroup;
-    vkGetPhysicalDeviceProperties2(b->physical_device, &props2);
+    // Same proc-addr loading as Features2 above (see comment there):
+    // subgroup info is optional, so if the function is unavailable
+    // the subgroup fields just stay 0 = unknown.
+    PFN_vkGetPhysicalDeviceProperties2 pfn_get_properties2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceProperties2"));
+    if(pfn_get_properties2)
+        pfn_get_properties2(b->physical_device, &props2);
     if (subgroup.subgroupSize != 0) {
         info.capabilities.subgroup_size = subgroup.subgroupSize;
         info.capabilities.subgroup_supported_operations = subgroup.supportedOperations;
