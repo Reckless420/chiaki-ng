@@ -43,6 +43,12 @@
             app:summary="@string/preferences_log_verbose_summary"
             app:icon="@drawable/ic_log" />
 
+        <SwitchPreference
+            app:key="@string/preferences_frame_generation_enabled_key"
+            app:title="@string/preferences_frame_generation_enabled_title"
+            app:summary="@string/preferences_frame_generation_enabled_summary"
+            app:icon="@drawable/ic_motion" />
+
         <Preference
             app:key="logs"
             app:summary="@string/preferences_logs_summary"
