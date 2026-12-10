@@ -5,6 +5,7 @@ package com.metallic.chiaki.settings
 import android.app.Activity
 import android.content.Intent
 import android.content.res.Resources
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import androidx.lifecycle.Observer
@@ -23,6 +24,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 	override fun getBoolean(key: String?, defValue: Boolean) = when(key)
 	{
 		preferences.logVerboseKey -> preferences.logVerbose
+		preferences.frameGenerationEnabledKey -> preferences.frameGenerationEnabled
 		preferences.swapCrossMoonKey -> preferences.swapCrossMoon
 		preferences.rumbleEnabledKey -> preferences.rumbleEnabled
 		preferences.motionEnabledKey -> preferences.motionEnabled
@@ -35,6 +37,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		when(key)
 		{
 			preferences.logVerboseKey -> preferences.logVerbose = value
+			preferences.frameGenerationEnabledKey -> preferences.frameGenerationEnabled = value
 			preferences.swapCrossMoonKey -> preferences.swapCrossMoon = value
 			preferences.rumbleEnabledKey -> preferences.rumbleEnabled = value
 			preferences.motionEnabledKey -> preferences.motionEnabled = value
@@ -92,6 +95,13 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 		val preferences = viewModel.preferences
 		preferenceManager.preferenceDataStore = DataStore(preferences)
 		setPreferencesFromResource(R.xml.preferences, rootKey)
+
+		// Frame generation needs AMediaCodec_getOutputImage (API 26+).
+		// Hide the toggle on older Android; the native side refuses
+		// it too, but there is no point showing a switch that does
+		// nothing.
+		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+			preferenceScreen.findPreference<SwitchPreference>(getString(R.string.preferences_frame_generation_enabled_key))?.isVisible = false
 
 		preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_resolution_key))?.let {
 			it.entryValues = Preferences.resolutionAll.map { res -> res.value }.toTypedArray()
