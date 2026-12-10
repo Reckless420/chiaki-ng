@@ -55,6 +55,37 @@ class StreamActivity : AppCompatActivity()
 
 	private val uiVisibilityHandler = Handler(Looper.getMainLooper())
 
+	// True while the stream wants pointer capture (see below).
+	private var streamPointerCaptureWanted = false
+
+	// Pointer capture (PS4 touchpad acting as a phone mouse fix):
+	// while the stream is up, take the mouse cursor over completely.
+	// The system cursor is hidden and the touchpad is routed to the
+	// game as PS touchpad input (StreamInput.onCapturedPointerEvent)
+	// instead of moving a cursor over the UI and clicking things.
+	// Touchscreen taps still work for the overlay. Harmless with no
+	// mouse connected: requestPointerCapture just returns false.
+	private fun requestStreamPointerCapture()
+	{
+		if(!streamPointerCaptureWanted)
+			return
+		binding.surfaceView.requestFocus()
+		binding.surfaceView.requestPointerCapture()
+	}
+
+	override fun onCapturedPointerEvent(event: MotionEvent): Boolean =
+		viewModel.input.onCapturedPointerEvent(event) || super.onCapturedPointerEvent(event)
+
+	override fun onPointerCaptureChange(hasCapture: Boolean)
+	{
+		super.onPointerCaptureChange(hasCapture)
+		// If capture was lost while streaming (an overlay or dialog
+		// stole it), take it back so the touchpad can't move the
+		// system cursor over the UI again.
+		if(!hasCapture && streamPointerCaptureWanted && !isFinishing && !isDestroyed)
+			binding.surfaceView.post { requestStreamPointerCapture() }
+	}
+
 	override fun onCreate(savedInstanceState: Bundle?)
 	{
 		super.onCreate(savedInstanceState)
@@ -158,11 +189,16 @@ class StreamActivity : AppCompatActivity()
 		super.onResume()
 		hideSystemUI()
 		viewModel.session.resume()
+		streamPointerCaptureWanted = true
+		requestStreamPointerCapture()
 	}
 
 	override fun onPause()
 	{
 		super.onPause()
+		streamPointerCaptureWanted = false
+		binding.surfaceView.releasePointerCapture()
+		viewModel.input.clearCapturedTouchpad()
 		viewModel.session.pause()
 	}
 
@@ -213,7 +249,10 @@ class StreamActivity : AppCompatActivity()
 	{
 		super.onWindowFocusChanged(hasFocus)
 		if(hasFocus)
+		{
 			hideSystemUI()
+			requestStreamPointerCapture()
+		}
 	}
 
 	private fun hideSystemUI()
