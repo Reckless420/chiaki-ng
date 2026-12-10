@@ -15,6 +15,7 @@ typedef struct ANativeWindow ANativeWindow;
 #ifdef CHIAKI_ZEROFG_ENABLED
 // The ZeroFG bridge (integration-skeleton/zerofg_bridge.h). Opaque here.
 struct ZerofgBridge;
+typedef struct AImageReader AImageReader;
 #endif
 
 typedef struct android_chiaki_video_decoder_t
@@ -34,6 +35,12 @@ typedef struct android_chiaki_video_decoder_t
 	// valid when the bridge is compiled in; the plain fields below
 	// exist always (a few dozen bytes) so init() stays simple.
 	struct ZerofgBridge *bridge; // owned; NULL when off or after fail-open
+	// Captures decoded frames: MediaCodec renders into this reader's
+	// surface and the output thread pulls AImages out of it. Owned;
+	// NULL when off or after fail-open. (AMediaCodec_getOutputImage
+	// does not exist in the NDK — it is Java-only — so the reader is
+	// the supported way to get frames as AImages.)
+	AImageReader *image_reader;
 #endif
 	bool frame_gen_enabled; // Settings toggle, applied before the codec is created
 	bool frame_gen_failed; // set by set_surface when a surface change fails; the output thread restarts in stock mode
@@ -42,7 +49,7 @@ typedef struct android_chiaki_video_decoder_t
 	int32_t output_format; // AHARDWAREBUFFER_FORMAT_* of the decoded frames
 	bool output_format_known; // set once the first frame's AHardwareBuffer is described
 	uint64_t frame_sequence; // strictly increasing, handed to the bridge
-	int consecutive_image_failures; // getOutputImage failures in a row; 5 = fail open
+	int consecutive_image_failures; // AImageReader acquire failures in a row; 5 = fail open
 } AndroidChiakiVideoDecoder;
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
