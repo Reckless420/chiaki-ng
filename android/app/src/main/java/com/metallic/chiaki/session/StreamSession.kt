@@ -18,7 +18,7 @@ data class StreamStateCreateError(val error: CreateError): StreamState()
 data class StreamStateQuit(val reason: QuitReason, val reasonString: String?): StreamState()
 data class StreamStateLoginPinRequest(val pinIncorrect: Boolean): StreamState()
 
-class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val input: StreamInput)
+class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val frameGenerationEnabled: Boolean, val input: StreamInput)
 {
 	var session: Session? = null
 		private set
@@ -61,6 +61,10 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			val session = Session(connectInfo, logManager.createNewFile().file.absolutePath, logVerbose)
 			_state.value = StreamStateConnecting
 			session.eventCallback = this::eventCallback
+			// Frame generation must be set before the surface is
+			// attached: the decoder only reads it when the codec is
+			// created. Takes effect on this connect.
+			session.setFrameGeneration(frameGenerationEnabled)
 			session.start()
 			val surface = surface
 			if(surface != null)
