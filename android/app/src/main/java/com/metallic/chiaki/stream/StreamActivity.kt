@@ -65,25 +65,29 @@ class StreamActivity : AppCompatActivity()
 	// instead of moving a cursor over the UI and clicking things.
 	// Touchscreen taps still work for the overlay. Harmless with no
 	// mouse connected: requestPointerCapture just returns false.
+	// NOTE: onCapturedPointerEvent / onPointerCaptureChange are View
+	// methods, not Activity methods — an Activity cannot override
+	// them (that failed compileDebugKotlin in runs #38/#39). The
+	// captured events are delivered through the SurfaceView's
+	// OnCapturedPointerListener instead, and capture is re-requested
+	// whenever the window or the SurfaceView regains focus.
+	private fun setupPointerCapture()
+	{
+		binding.surfaceView.setOnCapturedPointerListener { _, event ->
+			viewModel.input.onCapturedPointerEvent(event)
+		}
+		binding.surfaceView.setOnFocusChangeListener { _, hasFocus ->
+			if(hasFocus)
+				requestStreamPointerCapture()
+		}
+	}
+
 	private fun requestStreamPointerCapture()
 	{
 		if(!streamPointerCaptureWanted)
 			return
 		binding.surfaceView.requestFocus()
 		binding.surfaceView.requestPointerCapture()
-	}
-
-	override fun onCapturedPointerEvent(event: MotionEvent): Boolean =
-		viewModel.input.onCapturedPointerEvent(event) || super.onCapturedPointerEvent(event)
-
-	override fun onPointerCaptureChange(hasCapture: Boolean)
-	{
-		super.onPointerCaptureChange(hasCapture)
-		// If capture was lost while streaming (an overlay or dialog
-		// stole it), take it back so the touchpad can't move the
-		// system cursor over the UI again.
-		if(!hasCapture && streamPointerCaptureWanted && !isFinishing && !isDestroyed)
-			binding.surfaceView.post { requestStreamPointerCapture() }
 	}
 
 	override fun onCreate(savedInstanceState: Bundle?)
@@ -105,6 +109,7 @@ class StreamActivity : AppCompatActivity()
 
 		binding = ActivityStreamBinding.inflate(layoutInflater)
 		setContentView(binding.root)
+		setupPointerCapture()
 
 		WindowCompat.setDecorFitsSystemWindows(window, false)
 		insetsController = WindowCompat.getInsetsController(window, window.decorView)
@@ -299,9 +304,9 @@ class StreamActivity : AppCompatActivity()
 								finish()
 							}
 							.create()
-						dialogContents = StreamQuitDialog
-						dialog.show()
-					}
+							dialogContents = StreamQuitDialog
+							dialog.show()
+						}
 					else
 						finish()
 				}
@@ -320,8 +325,8 @@ class StreamActivity : AppCompatActivity()
 						}
 						.setNegativeButton(R.string.action_quit_session) { _, _ -> }
 						.create()
-					dialogContents = CreateErrorDialog
-					dialog.show()
+						dialogContents = CreateErrorDialog
+						dialog.show()
 				}
 			}
 
@@ -343,7 +348,7 @@ class StreamActivity : AppCompatActivity()
 						.setView(view)
 						.setPositiveButton(R.string.action_login_pin_connect) { _, _ ->
 							dialog = null
-							viewModel.session.setLoginPin(pinEditText.text.toString())
+								viewModel.session.setLoginPin(pinEditText.text.toString())
 						}
 						.setOnCancelListener {
 							dialog = null
@@ -354,8 +359,8 @@ class StreamActivity : AppCompatActivity()
 							finish()
 						}
 						.create()
-					dialogContents = PinRequestDialog
-					dialog.show()
+						dialogContents = PinRequestDialog
+						dialog.show()
 				}
 			}
 			else ->{}
