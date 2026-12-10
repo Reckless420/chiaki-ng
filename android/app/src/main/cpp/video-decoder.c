@@ -6,7 +6,7 @@
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
-#include <media/NdkMediaImage.h>
+#include <media/NdkImage.h>
 #include <android/hardware_buffer.h>
 #include <android/api-level.h>
 #include <android/native_window_jni.h>
