@@ -2,6 +2,8 @@ package com.metallic.chiaki.session
 
 import android.content.Context
 import android.hardware.*
+import android.os.Handler
+import android.os.Looper
 import android.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
@@ -40,7 +42,85 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		if(motionControllerState.r2State > 0U)
 			controllerState.r2State = motionControllerState.r2State
 
-		return controllerState or touchControllerState
+		return controllerState or touchControllerState or capturedTouchpadState
+	}
+
+	// Captured-pointer touchpad (PS4 controller touchpad acting as a
+	// phone mouse fix): when pointer capture is active the system
+	// cursor is hidden and the touchpad's relative movement arrives in
+	// onCapturedPointerEvent instead of moving a mouse cursor over the
+	// UI. We turn it back into an absolute PS touchpad touch. A short
+	// stillness timeout lifts the touch, since a mouse-like device
+	// sends no explicit finger-up event.
+	private val capturedTouchpadState = ControllerState()
+	private var capturedTouchId: UByte? = null
+	private var capturedTouchX = ControllerState.TOUCHPAD_WIDTH.toFloat() / 2f
+	private var capturedTouchY = ControllerState.TOUCHPAD_HEIGHT.toFloat() / 2f
+	private val capturedTouchHandler = Handler(Looper.getMainLooper())
+	private val capturedTouchLiftRunnable = Runnable { liftCapturedTouch() }
+
+	private fun liftCapturedTouch()
+	{
+		capturedTouchId?.let { capturedTouchpadState.stopTouch(it) }
+		capturedTouchId = null
+		capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
+		controllerStateUpdated()
+	}
+
+	fun clearCapturedTouchpad()
+	{
+		capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+		liftCapturedTouch()
+	}
+
+	// Called from StreamActivity.onCapturedPointerEvent while pointer
+	// capture is active. Returns true when the event was consumed as
+	// PS touchpad input (so it never reaches the UI as a mouse click).
+	fun onCapturedPointerEvent(event: MotionEvent): Boolean
+	{
+		if(event.source and InputDevice.SOURCE_MOUSE != InputDevice.SOURCE_MOUSE)
+			return false
+		when(event.actionMasked)
+		{
+			MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE ->
+			{
+				val dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+				val dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+				capturedTouchX = (capturedTouchX + dx).coerceIn(0f, (ControllerState.TOUCHPAD_WIDTH - 1).toFloat())
+				capturedTouchY = (capturedTouchY + dy).coerceIn(0f, (ControllerState.TOUCHPAD_HEIGHT - 1).toFloat())
+				val x = capturedTouchX.toUInt().toUShort()
+				val y = capturedTouchY.toUInt().toUShort()
+				if(capturedTouchId == null)
+					capturedTouchId = capturedTouchpadState.startTouch(x, y)
+				else
+					capturedTouchpadState.setTouchPos(capturedTouchId!!, x, y)
+				capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+				capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
+				controllerStateUpdated()
+				return true
+			}
+			MotionEvent.ACTION_BUTTON_PRESS ->
+			{
+				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				{
+					capturedTouchpadState.buttons = capturedTouchpadState.buttons or ControllerState.BUTTON_TOUCHPAD
+					controllerStateUpdated()
+					return true
+				}
+				return false
+			}
+			MotionEvent.ACTION_BUTTON_RELEASE ->
+			{
+				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				{
+					capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
+					controllerStateUpdated()
+					return true
+				}
+				return false
+			}
+			else -> return false
+		}
 	}
 
 	private val sensorControllerState = ControllerState() // from Motion Sensors
