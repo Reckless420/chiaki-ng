@@ -18,6 +18,7 @@
 #endif
 
 #include <string.h>
+#include <unistd.h> // usleep, for polling AImageReader for the next image
 
 #define INPUT_BUFFER_TIMEOUT_MS 10
 
@@ -36,6 +37,7 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	decoder->frame_gen_failed = false;
 #ifdef CHIAKI_ZEROFG_ENABLED
 	decoder->bridge = NULL;
+	decoder->image_reader = NULL;
 #endif
 	decoder->output_width = target_width;
 	decoder->output_height = target_height;
@@ -61,9 +63,24 @@ static void destroy_bridge(AndroidChiakiVideoDecoder *decoder)
 #endif
 }
 
+#ifdef CHIAKI_ZEROFG_ENABLED
+// Destroy the frame-capture AImageReader if one exists. Safe to call
+// with none. The reader owns its ANativeWindow; deleting the reader
+// releases it, so never ANativeWindow_release the reader window.
+static void destroy_image_reader(AndroidChiakiVideoDecoder *decoder)
+{
+	if(decoder->image_reader)
+	{
+		AImageReader_delete(decoder->image_reader);
+		decoder->image_reader = NULL;
+	}
+}
+#endif
+
 // Start the decoder. Caller MUST hold codec_mutex. `output_window` is
-// the ANativeWindow MediaCodec renders into, or NULL when frame
-// generation is on (frames are captured instead of rendered). Creates
+// the ANativeWindow MediaCodec renders into — the display window in
+// stock mode, or the AImageReader window when frame generation is on
+// (frames are captured instead of rendered to screen). Creates
 // the codec, configures it, starts it, spawns the output thread.
 // Returns CHIAKI_ERR_SUCCESS; on error the codec is deleted and
 // decoder->codec is NULL. (Factored out of set_surface so both the
@@ -120,9 +137,9 @@ static ChiakiErrorCode start_decoder_locked(AndroidChiakiVideoDecoder *decoder, 
 #ifdef CHIAKI_ZEROFG_ENABLED
 // Restart the decoder in stock mode. Called ONLY from the decoder
 // output thread, after a bridge failure (or after frame_gen_failed was
-// set by set_surface). It stops the NULL-surface codec WITHOUT joining
-// the output thread (it cannot join itself), destroys the bridge, and
-// re-creates the codec on the stored window — which spawns a NEW output
+// set by set_surface). It stops the frame-gen codec WITHOUT joining
+// the output thread (it cannot join itself), destroys the bridge and
+// the image reader, and re-creates the codec on the stored window — which spawns a NEW output
 // thread. The caller must then exit (return NULL). Caller must NOT
 // hold codec_mutex. The user sees a brief flicker, not a black screen.
 static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *decoder)
@@ -132,6 +149,7 @@ static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *de
 	decoder->frame_gen_enabled = false;
 	decoder->frame_gen_failed = false;
 	destroy_bridge(decoder);
+	destroy_image_reader(decoder);
 	if(decoder->codec)
 	{
 		AMediaCodec_stop(decoder->codec);
@@ -166,9 +184,9 @@ void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder
 #ifdef CHIAKI_ZEROFG_ENABLED
 		if(enabled && android_get_device_api_level() < 26)
 		{
-			// AMediaCodec_getOutputImage / AImage / AHardwareBuffer
-			// need API 26+. The Settings UI hides the toggle below
-			// 26; this is the native backstop.
+			// AImageReader / AImage / AHardwareBuffer need API 26+.
+			// The Settings UI hides the toggle below 26; this is
+			// the native backstop.
 			CHIAKI_LOGI(decoder->log, "Frame generation needs Android 8.0 (API 26)+; ignoring");
 			enabled = false;
 		}
@@ -199,6 +217,9 @@ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
 	}
 	AMediaCodec_delete(decoder->codec);
 	decoder->codec = NULL;
+#ifdef CHIAKI_ZEROFG_ENABLED
+	destroy_image_reader(decoder);
+#endif
 	decoder->shutdown_output = false;
 }
 
@@ -207,6 +228,9 @@ void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder)
 	if(decoder->codec)
 		kill_decoder(decoder);
 	destroy_bridge(decoder);
+#ifdef CHIAKI_ZEROFG_ENABLED
+	destroy_image_reader(decoder);
+#endif
 	chiaki_mutex_fini(&decoder->codec_mutex);
 }
 
@@ -292,7 +316,44 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 
 	ANativeWindow *output_window = NULL;
 #ifdef CHIAKI_ZEROFG_ENABLED
-	output_window = (decoder->frame_gen_enabled && decoder->bridge) ? NULL : decoder->window;
+	if(decoder->frame_gen_enabled && decoder->bridge)
+	{
+		// Capture decoded frames with an AImageReader: MediaCodec
+		// renders into the reader's surface and the output thread
+		// pulls AImages out of it. This is the supported NDK way
+		// to get frames as AImages — AMediaCodec_getOutputImage
+		// does not exist in the NDK (Java only), which is what
+		// broke builds #17–#24. On failure, fall through to the
+		// stock path below (fail open at startup).
+		media_status_t rr = AImageReader_new((int32_t)decoder->target_width,
+			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
+			&decoder->image_reader);
+		if(rr != AMEDIA_OK || !decoder->image_reader)
+		{
+			CHIAKI_LOGI(decoder->log, "AImageReader creation failed (%d); falling back to stock path", (int)rr);
+			zerofg_bridge_destroy(decoder->bridge);
+			decoder->bridge = NULL;
+			decoder->frame_gen_enabled = false;
+			output_window = decoder->window;
+		}
+		else
+		{
+			ANativeWindow *reader_window = NULL;
+			if(AImageReader_getWindow(decoder->image_reader, &reader_window) != AMEDIA_OK || !reader_window)
+			{
+				CHIAKI_LOGI(decoder->log, "AImageReader window failed; falling back to stock path");
+				destroy_image_reader(decoder);
+				zerofg_bridge_destroy(decoder->bridge);
+				decoder->bridge = NULL;
+				decoder->frame_gen_enabled = false;
+				output_window = decoder->window;
+			}
+			else
+				output_window = reader_window;
+		}
+	}
+	else
+		output_window = decoder->window;
 #else
 	output_window = decoder->window;
 #endif
@@ -302,10 +363,12 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 #ifdef CHIAKI_ZEROFG_ENABLED
 		if(decoder->bridge)
 		{
-			// The NULL-surface codec failed to start: the bridge is
-			// useless without it. Destroy it and retry stock.
+			// The frame-gen codec failed to start: the bridge and
+			// reader are useless without it. Destroy both and
+			// retry stock.
 			zerofg_bridge_destroy(decoder->bridge);
 			decoder->bridge = NULL;
+			destroy_image_reader(decoder);
 			decoder->frame_gen_enabled = false;
 			err = start_decoder_locked(decoder, decoder->window);
 		}
@@ -395,13 +458,33 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 				bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
 				if(info.size != 0 && !eos)
 				{
+					if(!decoder->image_reader)
+					{
+						CHIAKI_LOGE(decoder->log, "Frame generation has no AImageReader; falling back to stock path");
+						android_chiaki_video_decoder_fail_open(decoder);
+						break;
+					}
+					// Render this buffer into the AImageReader
+					// surface, then pull the image back out of the
+					// reader. The image may take a moment to
+					// arrive, so poll briefly (up to ~50ms).
+					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, true);
 					AImage *image = NULL;
-					media_status_t img_status = AMediaCodec_getOutputImage(decoder->codec, (size_t)status, &image);
+					media_status_t img_status = AMEDIA_OK;
+					int tries = 0;
+					do
+					{
+						img_status = AImageReader_acquireNextImage(decoder->image_reader, &image);
+						if(img_status == AMEDIA_OK && image)
+							break;
+						if(tries++ >= 50)
+							break;
+						usleep(1000);
+					} while(1);
 					if(img_status != AMEDIA_OK || !image)
 					{
 						decoder->consecutive_image_failures++;
-						CHIAKI_LOGE(decoder->log, "AMediaCodec_getOutputImage() failed: %d (failure %d in a row)", (int)img_status, decoder->consecutive_image_failures);
-						AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
+						CHIAKI_LOGE(decoder->log, "AImageReader_acquireNextImage() failed: %d (failure %d in a row)", (int)img_status, decoder->consecutive_image_failures);
 						if(decoder->consecutive_image_failures >= 5)
 						{
 							android_chiaki_video_decoder_fail_open(decoder);
@@ -416,7 +499,6 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 					{
 						CHIAKI_LOGE(decoder->log, "AImage_getHardwareBuffer() failed");
 						AImage_delete(image);
-						AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
 						continue;
 					}
 					// Learn the real output size/format from the
@@ -443,7 +525,9 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 						decoder->frame_sequence++, info.presentationTimeUs,
 						(uint32_t)decoder->output_width, (uint32_t)decoder->output_height,
 						decoder->output_format);
-					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
+					// The output buffer was already released (with
+					// render=true) into the reader before the image
+					// was acquired, so nothing to release here.
 					if(st != kOk)
 					{
 						CHIAKI_LOGE(decoder->log, "Frame generation failed (%s); falling back to stock path",
