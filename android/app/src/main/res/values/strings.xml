@@ -77,6 +77,8 @@
     <string name="preferences_codec_title">Codec</string>
     <string name="preferences_log_verbose_title">Verbose Logging</string>
     <string name="preferences_log_verbose_summary">Warning: This logs a LOT! Don\'t enable for regular use.</string>
+    <string name="preferences_frame_generation_enabled_title">Frame Generation (30 to 60fps)</string>
+    <string name="preferences_frame_generation_enabled_summary">Turns 30fps games like GTA 6 into smooth 60fps on your phone. Experimental — may add a little lag, and turns itself off if it fails. Needs Android 8 or newer.</string>
     <string name="preferences_resolution_title_360p">360p</string>
     <string name="preferences_resolution_title_540p">540p</string>
     <string name="preferences_resolution_title_720p">720p</string>
@@ -114,6 +116,7 @@
     <string name="preferences_motion_enabled_key">motion_enabled</string>
     <string name="preferences_button_haptic_enabled_key">button_haptic_enabled</string>
     <string name="preferences_log_verbose_key">log_verbose</string>
+    <string name="preferences_frame_generation_enabled_key">frame_generation_enabled</string>
     <string name="preferences_import_settings_key">import_settings</string>
     <string name="preferences_export_settings_key">export_settings</string>
     <string name="preferences_swap_cross_moon_key">swap_cross_moon</string>
