@@ -107,6 +107,7 @@ typedef struct ZerofgFrameSlot {
     uint32_t width;
     uint32_t height;
     int32_t ahb_format;                // AHARDWAREBUFFER_FORMAT_* of the buffer
+    bool import_is_10bit;              // resolved at import time (see import_frame)
     bool in_use;
 } ZerofgFrameSlot;
 
