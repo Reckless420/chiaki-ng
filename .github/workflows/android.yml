@@ -15,17 +15,24 @@
 # Notes:
 #   - Run #1 (old fork, 2026-12-09 23:11 MST) FAILED after 38s at the
 #     'Set up Android SDK' step (android-actions/setup-android@v3,
-#     10s). Checkout and JDK setup had passed. The actual error lines
-#     at the end of that step's log were never seen. This workflow no
-#     longer uses that action: it installs the SDK command-line tools
-#     directly (below), so every line shows in the log and a failure
-#     is diagnosable. If this step fails, screenshot the red lines.
+#     10s). The error was 'Warning: Failed to find package tools' and
+#     'Error: The process /usr/local/lib/android/sdk/cmdline-tools/
+#     16.0/bin/sdkmanager failed with exit code 1' — the action's own
+#     sdkmanager call failed. This workflow no longer uses that action:
+#     it installs the SDK command-line tools directly (below), so every
+#     line shows in the log and a failure is diagnosable. If this step
+#     fails, screenshot the red lines.
 #   - setup-java was bumped v4 -> v5 (v4 is deprecated, per the run #1
 #     annotations — those were warnings, not the failure).
 #   - The build fetches ZeroFG 1.2.2 at configure time (FetchContent,
 #     see android/app/CMakeLists.txt) and needs glslangValidator +
 #     spirv-opt for the bridge's YUV->RGB shader — installed below.
 #     If either is missing, CMake fails loudly at configure time.
+#   - Run #2 (1m 41s) and run #3 (2m 19s), commit 35bdf0f, both FAILED in
+#     'Build debug APK' with 'CMake Error at lib/protobuf/CMakeLists.txt:4 —
+#     Could not find protoc', task :app:configureCMakeDebug[arm64-v8a] FAILED.
+#     SDK/NDK and shader steps passed. Fix: install protobuf-compiler
+#     (protoc) before the build step, below.
 #   - Release signing is intentionally NOT included: it needs a
 #     keystore and secrets (see android/app/build.gradle:
 #     chiakiKeystore). Debug APK is sideloadable without it.
@@ -83,6 +90,16 @@ jobs:
           sudo apt-get install -y glslang-tools spirv-tools
           glslangValidator --version
           spirv-opt --version
+
+      - name: Install protoc (Protocol Buffers compiler)
+        run: |
+          # Run #2 (1m 41s) and run #3 (2m 19s) both failed in 'Build debug APK'
+          # with: CMake Error at lib/protobuf/CMakeLists.txt:4 — Could not find protoc
+          # Task :app:configureCMakeDebug[arm64-v8a] FAILED. The SDK/NDK and shader
+          # steps passed; the runner simply has no protoc. Install it here.
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          protoc --version
 
       - name: Build debug APK
         working-directory: android
