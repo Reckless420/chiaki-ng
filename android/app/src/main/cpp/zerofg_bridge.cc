@@ -56,6 +56,17 @@
 #define ZFG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, ZFG_LOG_TAG, __VA_ARGS__)
 #define ZFG_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, ZFG_LOG_TAG, __VA_ARGS__)
 
+// AHardwareBuffer format constants (API 26+). The NDK header did not
+// expose AHARDWAREBUFFER_FORMAT_YCbCr_420_888 in the GitHub build
+// (runs #20/#21: use of undeclared identifier), so define the numeric
+// values here if the header did not. 0x23 = YCbCr_420_888, 0x36 = P010.
+#ifndef AHARDWAREBUFFER_FORMAT_YCbCr_420_888
+#define AHARDWAREBUFFER_FORMAT_YCbCr_420_888 0x23
+#endif
+#ifndef AHARDWAREBUFFER_FORMAT_YCbCr_P010
+#define AHARDWAREBUFFER_FORMAT_YCbCr_P010 0x36
+#endif
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
