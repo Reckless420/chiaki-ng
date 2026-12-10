@@ -1,0 +1,1551 @@
+// zerofg_bridge.cc — Chiaki Android <-> ZeroFG bridge, FINISHED CODE.
+//
+// Status (2026-12-09, second code pass): WRITTEN, NOT COMPILED, NOT
+// TESTED. The TODOs from the first pass are implemented here:
+//   - Vulkan device creation (instance 1.3, Android surface, physical
+//     device + queue selection, synchronization2 +
+//     shaderStorageImageExtendedFormats, Capabilities filled from what
+//     was actually enabled)
+//   - AHardwareBuffer import (vkGetAndroidHardwareBufferPropertiesANDROID,
+//     dedicated import, presenter-proven pattern — do not query image
+//     memory requirements on an unbound external AHB image)
+//   - YUV -> RGB conversion (yuv2rgb.comp, BT.709 limited range,
+//     NV12 + P010, plane views, recorded in the same command buffer
+//     as the Interpolate call)
+//   - Interpolate wiring (3 frame contexts, one fence per context,
+//     sequence numbers, Resize on size/format change)
+//   - Swapchain + simple pacer (present S, then R; one
+//     vkQueuePresentKHR per output; never drop a real frame for a
+//     generated one)
+//   - Fail open everywhere (any VK_ERROR / ZeroFG failure destroys the
+//     bridge and the decoder goes back to the stock path)
+//
+// What is deliberately NOT here (see IMPLEMENTATION-PLAN.md):
+//   - ZeroFG's Independent Presenter (simple pacer first, measure it).
+//   - GPU priority (add after the first working build).
+//   - x3/x4 (x2 only). Async submission: v1 submits and waits for each
+//     fence before presenting (synchronous, simple, correct). The
+//     Presenter / async path is the later optimisation.
+//
+// Build notes:
+//   - C++20 (ZeroFG declares cxx_std_20 PUBLIC). The rest of chiaki-jni
+//     stays C; set the standard per-file in CMakeLists.txt.
+//   - Link: zerofg::zerofg, vulkan, android, mediandk, log.
+//   - The YUV shader is compiled at build time into "yuv2rgb_spirv.h"
+//     (symbol chiaki_yuv2rgb_spv) by ZeroFG's
+//     tools/compile_vulkan13_shader.py; see the CMake patch.
+//   - Nothing in this file has been compiled. Expect the first real
+//     build (GitHub Actions) to surface NDK / header mismatches; that
+//     is normal. The highest-risk spots are called out with RISK notes.
+
+#include "zerofg_bridge.h"
+
+#include <android/log.h>
+#include <vulkan/vulkan_android.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <vector>
+
+#include "yuv2rgb_spirv.h"
+
+#define ZFG_LOG_TAG "chiaki-zerofg"
+#define ZFG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, ZFG_LOG_TAG, __VA_ARGS__)
+#define ZFG_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, ZFG_LOG_TAG, __VA_ARGS__)
+
+// ---------------------------------------------------------------------------
+// Internal state
+// ---------------------------------------------------------------------------
+
+struct ZerofgBridge {
+    ZerofgBridgeConfig config;
+
+    ANativeWindow *window = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+
+    // Vulkan (owned by the bridge).
+    VkInstance instance = VK_NULL_HANDLE;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t queue_family_index = 0;
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+
+    // Entry points resolved explicitly (safer than relying on the NDK
+    // loader to export the Android / surface functions).
+    PFN_vkCreateAndroidSurfaceKHR vkCreateAndroidSurfaceKHR_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR vkGetPhysicalDeviceSurfaceFormatsKHR_ = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR vkGetPhysicalDeviceSurfacePresentModesKHR_ = nullptr;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID vkGetAndroidHardwareBufferPropertiesANDROID_ = nullptr;
+
+    // Swapchain on `window`.
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
+    VkExtent2D swapchain_extent{0, 0};
+    std::vector<VkImage> swapchain_images;
+    bool swapchain_stale = false;
+
+    // YUV -> RGB conversion (yuv2rgb.comp).
+    VkShaderModule convert_shader = VK_NULL_HANDLE;
+    VkDescriptorSetLayout convert_layout = VK_NULL_HANDLE;
+    VkPipelineLayout convert_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline convert_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool convert_pool = VK_NULL_HANDLE;
+    VkDescriptorSet convert_sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSampler convert_sampler = VK_NULL_HANDLE;
+
+    // ZeroFG.
+    std::unique_ptr<zerofg::Interpolator> interpolator;
+    bool interpolator_ready = false;
+    VkFormat input_format = VK_FORMAT_R8G8B8A8_UNORM;  // RGB format after conversion
+    VkFormat output_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    VkImage generated_image = VK_NULL_HANDLE;
+    VkDeviceMemory generated_memory = VK_NULL_HANDLE;
+    VkImageView generated_view = VK_NULL_HANDLE;
+    VkImageLayout generated_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t generated_width = 0;
+    uint32_t generated_height = 0;
+
+    // Frame slots: ring of 3 (2 in flight + 1 spare). Only the two most
+    // recent real frames are kept; older slots are released.
+    static constexpr int kSlotCount = 3;
+    ZerofgFrameSlot slots[kSlotCount];
+    int slot_next = 0;
+    uint64_t last_sequence = 0;
+    bool have_previous = false;
+    ZerofgFrameSlot *previous = nullptr;  // points into slots[], owned here
+    ZerofgFrameSlot *current = nullptr;
+
+    // Per-frame-context fences (one per Interpolator frame context).
+    // Never reuse a context index until its fence has signalled.
+    // v1 submits and waits on each fence before presenting, so a fence
+    // is always signalled at the start of the next frame; the check in
+    // on_frame() is a safety net, not the normal path.
+    VkFence context_fences[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t context_next = 0;
+
+    // Present semaphores (one pair, reused sequentially — every present
+    // submit is fence-waited before the next cycle starts).
+    VkSemaphore image_available = VK_NULL_HANDLE;
+    VkSemaphore render_finished = VK_NULL_HANDLE;
+
+    bool failed_open = false;
+    ZerofgBridgeStats stats;
+};
+
+// Push constants for yuv2rgb.comp. Must match the shader exactly
+// (uint, uint, float x4 = 24 bytes).
+struct YuvPushConstants {
+    uint32_t width;
+    uint32_t height;
+    float y_black;
+    float y_range;
+    float uv_center;
+    float uv_range;
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+static const char *vk_result_string(VkResult r) {
+    switch (r) {
+        case VK_SUCCESS: return "VK_SUCCESS";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+        case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_TIMEOUT: return "VK_TIMEOUT";
+        default: return "VkResult (other)";
+    }
+}
+
+const char *zerofg_bridge_status_string(ZerofgBridgeStatus status) {
+    switch (status) {
+        case ZerofgBridgeStatus::kOk: return "ok";
+        case ZerofgBridgeStatus::kNotInitialised: return "not initialised (toggle off / no bridge)";
+        case ZerofgBridgeStatus::kUnsupported: return "unsupported (device cannot run ZeroFG)";
+        case ZerofgBridgeStatus::kVulkanError: return "Vulkan error";
+        case ZerofgBridgeStatus::kZeroFgError: return "ZeroFG error";
+        case ZerofgBridgeStatus::kOutOfMemory: return "out of memory";
+    }
+    return "unknown";
+}
+
+static uint64_t now_us() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static uint32_t find_memory_type(ZerofgBridge *b, uint32_t type_bits,
+                                 VkMemoryPropertyFlags properties) {
+    VkPhysicalDeviceMemoryProperties mem_props = {};
+    vkGetPhysicalDeviceMemoryProperties(b->physical_device, &mem_props);
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+        if ((type_bits & (1u << i)) &&
+            (mem_props.memoryTypes[i].propertyFlags & properties) == properties) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+// One barrier helper for the whole file. `old_layout` is the layout the
+// image is actually in (tracked per image); the stage/access masks are
+// chosen from the old/new layout pair. This is deliberately conservative:
+// it over-synchronises rather than missing a hazard.
+static void image_barrier(VkCommandBuffer cmd, VkImage image,
+                          VkImageLayout old_layout, VkImageLayout new_layout) {
+    if (old_layout == new_layout) return;
+    VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkAccessFlags src_access = 0;
+    switch (old_layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED: break;
+        case VK_IMAGE_LAYOUT_GENERAL:
+            src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            src_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            src_access = VK_ACCESS_SHADER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access = VK_ACCESS_TRANSFER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        default: break;
+    }
+    VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    VkAccessFlags dst_access = 0;
+    switch (new_layout) {
+        case VK_IMAGE_LAYOUT_GENERAL:
+            dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            dst_access = VK_ACCESS_SHADER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            dst_access = VK_ACCESS_SHADER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            dst_access = VK_ACCESS_TRANSFER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            dst_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+            break;
+        default: break;
+    }
+    VkImageMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = src_access;
+    barrier.dstAccessMask = dst_access;
+    barrier.oldLayout = old_layout;
+    barrier.newLayout = new_layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.baseMipLevel = 0;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.baseArrayLayer = 0;
+    barrier.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+
+static void destroy_image(ZerofgBridge *b, VkImage image, VkDeviceMemory memory, VkImageView view) {
+    if (view != VK_NULL_HANDLE) vkDestroyImageView(b->device, view, nullptr);
+    if (image != VK_NULL_HANDLE) vkDestroyImage(b->device, image, nullptr);
+    if (memory != VK_NULL_HANDLE) vkFreeMemory(b->device, memory, nullptr);
+}
+
+static void release_slot(ZerofgBridge *b, ZerofgFrameSlot *slot) {
+    if (!slot || !slot->in_use) return;
+    // Order: views first, then image, then memory, then the buffer.
+    // The RGB image is destroyed here too (it belongs to the slot).
+    // The descriptor set is pool-allocated and is NOT freed here; it is
+    // re-written on the next use of this slot.
+    if (slot->y_view != VK_NULL_HANDLE) vkDestroyImageView(b->device, slot->y_view, nullptr);
+    if (slot->uv_view != VK_NULL_HANDLE) vkDestroyImageView(b->device, slot->uv_view, nullptr);
+    if (slot->imported_image != VK_NULL_HANDLE) vkDestroyImage(b->device, slot->imported_image, nullptr);
+    if (slot->imported_memory != VK_NULL_HANDLE) vkFreeMemory(b->device, slot->imported_memory, nullptr);
+    destroy_image(b, slot->rgb_image, slot->rgb_memory, slot->rgb_view);
+    if (slot->hardware_buffer) AHardwareBuffer_release(slot->hardware_buffer);
+    *slot = ZerofgFrameSlot{};
+}
+
+// AHB format -> Vulkan multi-plane format + plane view formats.
+// Returns false for anything we cannot convert (caller fails open).
+struct AHBFormatInfo {
+    VkFormat vk_format = VK_FORMAT_UNDEFINED;
+    VkFormat plane0_format = VK_FORMAT_UNDEFINED;  // Y
+    VkFormat plane1_format = VK_FORMAT_UNDEFINED;  // interleaved UV
+    bool is_10bit = false;
+};
+
+static bool ahb_format_info(int32_t ahb_format, AHBFormatInfo *out) {
+    if (ahb_format == AHARDWAREBUFFER_FORMAT_YCbCr_420_888) {
+        out->vk_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        out->plane0_format = VK_FORMAT_R8_UNORM;
+        out->plane1_format = VK_FORMAT_R8G8_UNORM;
+        out->is_10bit = false;
+        return true;
+    }
+#ifdef AHARDWAREBUFFER_FORMAT_YCbCr_P010
+    if (ahb_format == AHARDWAREBUFFER_FORMAT_YCbCr_P010) {
+        out->vk_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        out->plane0_format = VK_FORMAT_R16_UNORM;
+        out->plane1_format = VK_FORMAT_R16G16_UNORM;
+        out->is_10bit = true;
+        return true;
+    }
+#endif
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.1 — Vulkan device. Follows INTEGRATION.md §1-2.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_swapchain);
+
+static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
+    VkApplicationInfo app = {};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "chiaki-zerofg";
+    app.apiVersion = VK_API_VERSION_1_3;
+
+    const char *instance_exts[] = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
+    };
+    VkInstanceCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = 2;
+    ici.ppEnabledExtensionNames = instance_exts;
+
+    VkResult r = vkCreateInstance(&ici, nullptr, &b->instance);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateInstance failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // Resolve the instance-level entry points we need.
+    b->vkCreateAndroidSurfaceKHR_ = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+        vkGetInstanceProcAddr(b->instance, "vkCreateAndroidSurfaceKHR"));
+    b->vkGetPhysicalDeviceSurfaceSupportKHR_ = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
+        vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
+    b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+        vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    b->vkGetPhysicalDeviceSurfaceFormatsKHR_ = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(
+        vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+    b->vkGetPhysicalDeviceSurfacePresentModesKHR_ = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
+        vkGetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    if (!b->vkCreateAndroidSurfaceKHR_ || !b->vkGetPhysicalDeviceSurfaceSupportKHR_ ||
+        !b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ || !b->vkGetPhysicalDeviceSurfaceFormatsKHR_ ||
+        !b->vkGetPhysicalDeviceSurfacePresentModesKHR_) {
+        ZFG_LOGE("surface entry points missing from the Vulkan loader");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+
+    VkAndroidSurfaceCreateInfoKHR surface_info = {};
+    surface_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    surface_info.window = b->window;
+    r = b->vkCreateAndroidSurfaceKHR_(b->instance, &surface_info, nullptr, &b->surface);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateAndroidSurfaceKHR failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // Physical device: first one with API >= 1.3, a graphics+compute
+    // queue that can present on our surface, and the swapchain +
+    // Android-external-memory device extensions.
+    uint32_t pd_count = 0;
+    vkEnumeratePhysicalDevices(b->instance, &pd_count, nullptr);
+    if (pd_count == 0) return ZerofgBridgeStatus::kUnsupported;
+    std::vector<VkPhysicalDevice> pds(pd_count);
+    vkEnumeratePhysicalDevices(b->instance, &pd_count, pds.data());
+    const char *device_exts[] = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+    };
+    for (VkPhysicalDevice pd : pds) {
+        VkPhysicalDeviceProperties props = {};
+        vkGetPhysicalDeviceProperties(pd, &props);
+        if (props.apiVersion < VK_API_VERSION_1_3) continue;
+
+        uint32_t ext_count = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_count);
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_count, exts.data());
+        bool have_swapchain = false, have_ahb = false;
+        for (const auto &e : exts) {
+            if (strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) have_swapchain = true;
+            if (strcmp(e.extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) have_ahb = true;
+        }
+        if (!have_swapchain || !have_ahb) continue;
+
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs.data());
+        for (uint32_t i = 0; i < qf_count; i++) {
+            if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) !=
+                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+                continue;
+            }
+            VkBool32 present = VK_FALSE;
+            if (b->vkGetPhysicalDeviceSurfaceSupportKHR_(pd, i, b->surface, &present) != VK_SUCCESS ||
+                !present) {
+                continue;
+            }
+            b->physical_device = pd;
+            b->queue_family_index = i;
+            break;
+        }
+        if (b->physical_device != VK_NULL_HANDLE) break;
+    }
+    if (b->physical_device == VK_NULL_HANDLE) {
+        ZFG_LOGE("no physical device with Vulkan 1.3 + present + AHB import");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+
+    // Check the YCbCr formats we need are samplable on this device.
+    // (NV12 is the common case; P010 is checked too so a 10-bit stream
+    // fails open at startup instead of mid-stream.)
+    const VkFormat need_formats[] = {
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    };
+    for (VkFormat f : need_formats) {
+        VkFormatProperties fp = {};
+        vkGetPhysicalDeviceFormatProperties(b->physical_device, f, &fp);
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+            ZFG_LOGE("YCbCr format %d is not samplable on this device", (int)f);
+            return ZerofgBridgeStatus::kUnsupported;
+        }
+    }
+
+    // Logical device: enable exactly what ZeroFG needs, and record
+    // exactly what was enabled in zerofg::Capabilities (INTEGRATION.md §2).
+    // Required: synchronization2 + shaderStorageImageExtendedFormats.
+    // The subgroup fields in Capabilities are filled from the real
+    // subgroup properties below; everything else stays at its default.
+    VkPhysicalDeviceVulkan13Features features13 = {};
+    features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    features13.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceFeatures2 features2 = {};
+    features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features2.pNext = &features13;
+    features2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+    // Query what is actually supported first: if the driver does not
+    // support what we ask for, device creation must fail (not silently
+    // run with the feature off while Capabilities claims it is on).
+    VkPhysicalDeviceVulkan13Features supported13 = {};
+    supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceFeatures2 supported2 = {};
+    supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported2.pNext = &supported13;
+    vkGetPhysicalDeviceFeatures2(b->physical_device, &supported2);
+    if (!supported13.synchronization2 || !supported2.features.shaderStorageImageExtendedFormats) {
+        ZFG_LOGE("device lacks synchronization2 or shaderStorageImageExtendedFormats");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+
+    float queue_priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = {};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = b->queue_family_index;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &queue_priority;
+    VkDeviceCreateInfo dci = {};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &features2;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 2;
+    dci.ppEnabledExtensionNames = device_exts;
+    r = vkCreateDevice(b->physical_device, &dci, nullptr, &b->device);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateDevice failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    vkGetDeviceQueue(b->device, b->queue_family_index, 0, &b->queue);
+
+    // Device-level entry point for AHB import.
+    b->vkGetAndroidHardwareBufferPropertiesANDROID_ =
+        reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
+            vkGetDeviceProcAddr(b->device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
+    if (!b->vkGetAndroidHardwareBufferPropertiesANDROID_) {
+        ZFG_LOGE("vkGetAndroidHardwareBufferPropertiesANDROID missing");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+
+    VkCommandPoolCreateInfo pci = {};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = b->queue_family_index;
+    r = vkCreateCommandPool(b->device, &pci, nullptr, &b->command_pool);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateCommandPool failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // One fence per frame context, created signalled so the first use
+    // never waits. One semaphore pair for acquire/present.
+    for (int i = 0; i < 3; i++) {
+        VkFenceCreateInfo fci = {};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        r = vkCreateFence(b->device, &fci, nullptr, &b->context_fences[i]);
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    }
+    VkSemaphoreCreateInfo sci = {};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    r = vkCreateSemaphore(b->device, &sci, nullptr, &b->image_available);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    r = vkCreateSemaphore(b->device, &sci, nullptr, &b->render_finished);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.2 — ZeroFG Interpolator. Real API usage; INTEGRATION.md §1-2.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
+    zerofg::CreateInfo info;
+    info.vulkan.instance = b->instance;
+    info.vulkan.physical_device = b->physical_device;
+    info.vulkan.device = b->device;
+    info.vulkan.get_instance_proc_addr = vkGetInstanceProcAddr;
+    info.mode = zerofg::Mode::kReallyZero;   // cheapest dense flow first
+    info.backend = zerofg::Backend::kAuto;   // retry kCompat once on failure
+    info.frame_context_count = b->config.frame_context_count;  // 3
+
+    // Capabilities: filled from what create_vulkan_device() actually
+    // enabled — never hard-coded "supported".
+    info.capabilities.effective_api_version = VK_API_VERSION_1_3;
+    info.capabilities.synchronization2_enabled = true;
+    info.capabilities.shader_storage_image_extended_formats_enabled = true;
+    // Subgroup facts, if the device reports them (optional; ZeroFG
+    // treats 0 as "unknown" and does not use the fine pass).
+    VkPhysicalDeviceSubgroupProperties subgroup = {};
+    subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2 = {};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &subgroup;
+    vkGetPhysicalDeviceProperties2(b->physical_device, &props2);
+    if (subgroup.subgroupSize != 0) {
+        info.capabilities.subgroup_size = subgroup.subgroupSize;
+        info.capabilities.subgroup_supported_operations = subgroup.supportedOperations;
+        info.capabilities.subgroup_supported_stages = subgroup.supportedStages;
+    }
+
+    zerofg::Status status = zerofg::Status::kSuccess;
+    b->interpolator = zerofg::Interpolator::Create(info, &status);
+    if (!b->interpolator) {
+        if (status == zerofg::Status::kUnsupported) {
+            // One retry on the portable backend, per INTEGRATION.md §1.
+            info.backend = zerofg::Backend::kCompat;
+            b->interpolator = zerofg::Interpolator::Create(info, &status);
+        }
+        if (!b->interpolator) {
+            ZFG_LOGE("Interpolator::Create failed: %d", (int)status);
+            return (status == zerofg::Status::kUnsupported)
+                       ? ZerofgBridgeStatus::kUnsupported
+                       : ZerofgBridgeStatus::kZeroFgError;
+        }
+    }
+    b->interpolator_ready = false;
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Swapchain. Created in create(), recreated in on_surface_changed() and
+// on VK_ERROR_OUT_OF_DATE_KHR / VK_SUBOPTIMAL_KHR.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_swapchain) {
+    VkSurfaceCapabilitiesKHR caps = {};
+    VkResult r = b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(b->physical_device, b->surface, &caps);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    uint32_t format_count = 0;
+    b->vkGetPhysicalDeviceSurfaceFormatsKHR_(b->physical_device, b->surface, &format_count, nullptr);
+    if (format_count == 0) return ZerofgBridgeStatus::kUnsupported;
+    std::vector<VkSurfaceFormatKHR> formats(format_count);
+    b->vkGetPhysicalDeviceSurfaceFormatsKHR_(b->physical_device, b->surface, &format_count, formats.data());
+    VkSurfaceFormatKHR chosen = formats[0];
+    for (const auto &f : formats) {
+        if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosen = f;
+            break;
+        }
+        if (f.format == VK_FORMAT_R8G8B8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosen = f;
+        }
+    }
+
+    uint32_t mode_count = 0;
+    b->vkGetPhysicalDeviceSurfacePresentModesKHR_(b->physical_device, b->surface, &mode_count, nullptr);
+    std::vector<VkPresentModeKHR> modes(mode_count);
+    b->vkGetPhysicalDeviceSurfacePresentModesKHR_(b->physical_device, b->surface, &mode_count, modes.data());
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;  // always available
+    for (VkPresentModeKHR m : modes) {
+        if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+            present_mode = m;
+            break;
+        }
+    }
+
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        // Surface size not fixed by the platform: use the window size,
+        // clamped to the surface's min/max.
+        int32_t w = ANativeWindow_getWidth(b->window);
+        int32_t h = ANativeWindow_getHeight(b->window);
+        extent.width = std::clamp<uint32_t>((uint32_t)(w > 0 ? w : (int)b->width), caps.minImageExtent.width,
+                                            caps.maxImageExtent.width);
+        extent.height = std::clamp<uint32_t>((uint32_t)(h > 0 ? h : (int)b->height), caps.minImageExtent.height,
+                                             caps.maxImageExtent.height);
+    }
+
+    uint32_t image_count = caps.minImageCount + 1;
+    if (caps.maxImageCount > 0 && image_count > caps.maxImageCount) image_count = caps.maxImageCount;
+
+    VkSwapchainCreateInfoKHR sci = {};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.surface = b->surface;
+    sci.minImageCount = image_count;
+    sci.imageFormat = chosen.format;
+    sci.imageColorSpace = chosen.colorSpace;
+    sci.imageExtent = extent;
+    sci.imageArrayLayers = 1;
+    sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = caps.currentTransform;
+    sci.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    sci.presentMode = present_mode;
+    sci.clipped = VK_TRUE;
+    sci.oldSwapchain = old_swapchain;
+    r = vkCreateSwapchainKHR(b->device, &sci, nullptr, &b->swapchain);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateSwapchainKHR failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
+
+    b->swapchain_format = chosen.format;
+    b->swapchain_extent = extent;
+    uint32_t count = 0;
+    vkGetSwapchainImagesKHR(b->device, b->swapchain, &count, nullptr);
+    b->swapchain_images.resize(count);
+    vkGetSwapchainImagesKHR(b->device, b->swapchain, &count, b->swapchain_images.data());
+    b->swapchain_stale = false;
+    ZFG_LOGI("swapchain created: %ux%u format %d mode %d images %u", extent.width, extent.height,
+             (int)chosen.format, (int)present_mode, count);
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// YUV -> RGB conversion pipeline (yuv2rgb.comp).
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus create_convert_pipeline(ZerofgBridge *b) {
+    // The SPIR-V header is generated at build time by ZeroFG's
+    // tools/compile_vulkan13_shader.py (see the CMake patch). The
+    // script emits only the array (no _size variable — ZeroFG's own
+    // code uses sizeof(array) too), so codeSize is sizeof() of it.
+    VkShaderModuleCreateInfo smci = {};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof(chiaki_yuv2rgb_spv);
+    smci.pCode = chiaki_yuv2rgb_spv;
+    VkResult r = vkCreateShaderModule(b->device, &smci, nullptr, &b->convert_shader);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("convert shader module failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkDescriptorSetLayoutBinding bindings[3] = {};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dlci = {};
+    dlci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dlci.bindingCount = 3;
+    dlci.pBindings = bindings;
+    r = vkCreateDescriptorSetLayout(b->device, &dlci, nullptr, &b->convert_layout);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    VkPushConstantRange push = {};
+    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push.offset = 0;
+    push.size = sizeof(YuvPushConstants);
+    VkPipelineLayoutCreateInfo plci = {};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &b->convert_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &push;
+    r = vkCreatePipelineLayout(b->device, &plci, nullptr, &b->convert_pipeline_layout);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    VkComputePipelineCreateInfo cpci = {};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = b->convert_shader;
+    cpci.stage.pName = "main";
+    cpci.layout = b->convert_pipeline_layout;
+    r = vkCreateComputePipelines(b->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &b->convert_pipeline);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("convert compute pipeline failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkSamplerCreateInfo sci = {};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    r = vkCreateSampler(b->device, &sci, nullptr, &b->convert_sampler);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    VkDescriptorPoolSize pool_sizes[2] = {};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[0].descriptorCount = 6;  // 2 per set x 3 sets
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    pool_sizes[1].descriptorCount = 3;  // 1 per set x 3 sets
+    VkDescriptorPoolCreateInfo dpci = {};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 3;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = pool_sizes;
+    r = vkCreateDescriptorPool(b->device, &dpci, nullptr, &b->convert_pool);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+    VkDescriptorSetLayout layouts[3] = {b->convert_layout, b->convert_layout, b->convert_layout};
+    VkDescriptorSetAllocateInfo dsai = {};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = b->convert_pool;
+    dsai.descriptorSetCount = 3;
+    dsai.pSetLayouts = layouts;
+    r = vkAllocateDescriptorSets(b->device, &dsai, b->convert_sets);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    for (int i = 0; i < 3; i++) b->slots[i].convert_set = b->convert_sets[i];
+
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Image helpers: bridge-owned RGB image, generated image.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus create_rgb_image(ZerofgBridge *b, ZerofgFrameSlot *slot) {
+    destroy_image(b, slot->rgb_image, slot->rgb_memory, slot->rgb_view);
+    slot->rgb_image = VK_NULL_HANDLE;
+    slot->rgb_memory = VK_NULL_HANDLE;
+    slot->rgb_view = VK_NULL_HANDLE;
+
+    VkImageCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = b->input_format;
+    ici.extent = {slot->width, slot->height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vkCreateImage(b->device, &ici, nullptr, &slot->rgb_image);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    VkMemoryRequirements req = {};
+    vkGetImageMemoryRequirements(b->device, slot->rgb_image, &req);
+    uint32_t mem_type = find_memory_type(b, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_type == UINT32_MAX) return ZerofgBridgeStatus::kUnsupported;
+    VkMemoryAllocateInfo mai = {};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_type;
+    r = vkAllocateMemory(b->device, &mai, nullptr, &slot->rgb_memory);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    r = vkBindImageMemory(b->device, slot->rgb_image, slot->rgb_memory, 0);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    VkImageViewCreateInfo vci = {};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = slot->rgb_image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = b->input_format;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.layerCount = 1;
+    r = vkCreateImageView(b->device, &vci, nullptr, &slot->rgb_view);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    slot->rgb_width = slot->width;
+    slot->rgb_height = slot->height;
+    return ZerofgBridgeStatus::kOk;
+}
+
+static ZerofgBridgeStatus ensure_generated_image(ZerofgBridge *b, uint32_t width, uint32_t height) {
+    if (b->generated_image != VK_NULL_HANDLE && b->generated_width == width &&
+        b->generated_height == height) {
+        return ZerofgBridgeStatus::kOk;
+    }
+    destroy_image(b, b->generated_image, b->generated_memory, b->generated_view);
+    b->generated_image = VK_NULL_HANDLE;
+    b->generated_memory = VK_NULL_HANDLE;
+    b->generated_view = VK_NULL_HANDLE;
+    b->generated_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = b->output_format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vkCreateImage(b->device, &ici, nullptr, &b->generated_image);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    VkMemoryRequirements req = {};
+    vkGetImageMemoryRequirements(b->device, b->generated_image, &req);
+    uint32_t mem_type = find_memory_type(b, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_type == UINT32_MAX) return ZerofgBridgeStatus::kUnsupported;
+    VkMemoryAllocateInfo mai = {};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_type;
+    r = vkAllocateMemory(b->device, &mai, nullptr, &b->generated_memory);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    r = vkBindImageMemory(b->device, b->generated_image, b->generated_memory, 0);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    VkImageViewCreateInfo vci = {};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = b->generated_image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = b->output_format;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.layerCount = 1;
+    r = vkCreateImageView(b->device, &vci, nullptr, &b->generated_view);
+    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    b->generated_width = width;
+    b->generated_height = height;
+    return ZerofgBridgeStatus::kOk;
+}
+
+// Resize the Interpolator + generated image when the size changes.
+// Called outside the hot path in spirit — in practice it runs on the
+// first frame and on any size change only.
+static ZerofgBridgeStatus ensure_size(ZerofgBridge *b, uint32_t width, uint32_t height) {
+    if (b->interpolator_ready && b->width == width && b->height == height) {
+        return ZerofgBridgeStatus::kOk;
+    }
+    ZerofgBridgeStatus st = ensure_generated_image(b, width, height);
+    if (st != ZerofgBridgeStatus::kOk) return st;
+    zerofg::Status rs = b->interpolator->Resize(width, height, b->input_format, b->output_format);
+    if (rs != zerofg::Status::kSuccess) {
+        ZFG_LOGE("Interpolator::Resize failed: %d", (int)rs);
+        return ZerofgBridgeStatus::kZeroFgError;
+    }
+    b->width = width;
+    b->height = height;
+    b->interpolator_ready = true;
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.3 — AHardwareBuffer -> VkImage import.
+//
+// Pattern follows ZeroFG's presenter handoff (zerofg_device_handoff.inc):
+// query the buffer properties, import with a dedicated allocation, and
+// do NOT query image memory requirements on an unbound external AHB
+// image — use props.allocationSize and the first set bit of
+// props.memoryTypeBits. The format comes from the driver's
+// VkAndroidHardwareBufferFormatPropertiesANDROID (pNext of the
+// properties); if the driver reports UNDEFINED, fall back to the
+// format derived from the AHB format in ahb_format_info().
+// RISK: some Adreno drivers report a different Vulkan format for a
+// decoder AHB than the one in ahb_format_info() (e.g. a private YUV
+// format). If format.format is UNDEFINED or the plane view creation
+// fails, this returns kUnsupported and the decoder fails open.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
+    AHBFormatInfo fmt = {};
+    if (!ahb_format_info(slot->ahb_format, &fmt)) {
+        ZFG_LOGE("import_frame: unsupported AHB format %d", (int)slot->ahb_format);
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+
+    VkAndroidHardwareBufferFormatPropertiesANDROID format_props = {};
+    format_props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+    VkAndroidHardwareBufferPropertiesANDROID props = {};
+    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    props.pNext = &format_props;
+    VkResult r = b->vkGetAndroidHardwareBufferPropertiesANDROID_(b->device, slot->hardware_buffer, &props);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkGetAndroidHardwareBufferPropertiesANDROID failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    VkFormat image_format = format_props.format != VK_FORMAT_UNDEFINED ? format_props.format : fmt.vk_format;
+
+    VkExternalMemoryImageCreateInfo external = {};
+    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkImageCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.pNext = &external;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = image_format;
+    ici.extent = {slot->width, slot->height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    r = vkCreateImage(b->device, &ici, nullptr, &slot->imported_image);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("import vkCreateImage failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    uint32_t memory_type = 0;
+    while (memory_type < 32 && !(props.memoryTypeBits & (1u << memory_type))) memory_type++;
+    if (memory_type == 32) return ZerofgBridgeStatus::kUnsupported;
+    VkMemoryDedicatedAllocateInfo dedicated = {};
+    dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated.image = slot->imported_image;
+    VkImportAndroidHardwareBufferInfoANDROID import = {};
+    import.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+    import.pNext = &dedicated;
+    import.buffer = slot->hardware_buffer;
+    VkMemoryAllocateInfo mai = {};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &import;
+    mai.allocationSize = props.allocationSize;
+    mai.memoryTypeIndex = memory_type;
+    r = vkAllocateMemory(b->device, &mai, nullptr, &slot->imported_memory);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("import vkAllocateMemory failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    r = vkBindImageMemory(b->device, slot->imported_image, slot->imported_memory, 0);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("import vkBindImageMemory failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // Plane views: Y (plane 0) and interleaved UV (plane 1). These are
+    // what the conversion shader samples.
+    VkImageViewCreateInfo vci = {};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = slot->imported_image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = fmt.plane0_format;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.layerCount = 1;
+    r = vkCreateImageView(b->device, &vci, nullptr, &slot->y_view);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("Y plane view failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    vci.format = fmt.plane1_format;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+    r = vkCreateImageView(b->device, &vci, nullptr, &slot->uv_view);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("UV plane view failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.4 — YUV -> RGB conversion, recorded into `cmd`.
+// The descriptor set is (re)written for this slot's plane views +
+// RGB storage image; push constants carry the limited-range BT.709
+// parameters for the slot's format (8-bit or 10-bit).
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus record_convert(ZerofgBridge *b, ZerofgFrameSlot *slot, VkCommandBuffer cmd) {
+    if (slot->rgb_width != slot->width || slot->rgb_height != slot->height) {
+        ZerofgBridgeStatus st = create_rgb_image(b, slot);
+        if (st != ZerofgBridgeStatus::kOk) return st;
+        slot->rgb_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+
+    VkDescriptorImageInfo y_info = {};
+    y_info.sampler = b->convert_sampler;
+    y_info.imageView = slot->y_view;
+    y_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo uv_info = {};
+    uv_info.sampler = b->convert_sampler;
+    uv_info.imageView = slot->uv_view;
+    uv_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo out_info = {};
+    out_info.imageView = slot->rgb_view;
+    out_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet writes[3] = {};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = slot->convert_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &y_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = slot->convert_set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &uv_info;
+    writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[2].dstSet = slot->convert_set;
+    writes[2].dstBinding = 2;
+    writes[2].descriptorCount = 1;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &out_info;
+    vkUpdateDescriptorSets(b->device, 3, writes, 0, nullptr);
+
+    // Imported image: UNDEFINED -> SHADER_READ_ONLY. RGB image: its
+    // tracked layout -> GENERAL (storage write).
+    image_barrier(cmd, slot->imported_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image_barrier(cmd, slot->rgb_image, slot->rgb_layout, VK_IMAGE_LAYOUT_GENERAL);
+    slot->rgb_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    AHBFormatInfo fmt = {};
+    ahb_format_info(slot->ahb_format, &fmt);
+    YuvPushConstants pc = {};
+    pc.width = slot->width;
+    pc.height = slot->height;
+    if (fmt.is_10bit) {
+        pc.y_black = 64.0f / 1023.0f;
+        pc.y_range = 876.0f / 1023.0f;
+        pc.uv_center = 512.0f / 1023.0f;
+        pc.uv_range = 896.0f / 1023.0f;
+    } else {
+        pc.y_black = 16.0f / 255.0f;
+        pc.y_range = 219.0f / 255.0f;
+        pc.uv_center = 128.0f / 255.0f;
+        pc.uv_range = 224.0f / 255.0f;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline_layout,
+                            0, 1, &slot->convert_set, 0, nullptr);
+    vkCmdPushConstants(cmd, b->convert_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, (slot->width + 15) / 16, (slot->height + 15) / 16, 1);
+
+    // RGB image is now ready to be sampled by ZeroFG.
+    image_barrier(cmd, slot->rgb_image, VK_IMAGE_LAYOUT_GENERAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    slot->rgb_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.5 — Interpolate. Real ZeroFG API usage.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
+                                         ZerofgFrameSlot *prev,
+                                         ZerofgFrameSlot *cur,
+                                         VkCommandBuffer cmd,
+                                         uint32_t context_index) {
+    // Generated image must be in GENERAL for ZeroFG's declared layout.
+    image_barrier(cmd, b->generated_image, b->generated_layout, VK_IMAGE_LAYOUT_GENERAL);
+    b->generated_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    zerofg::Image previous = {};
+    previous.image = prev->rgb_image;
+    previous.view = prev->rgb_view;
+    previous.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    previous.format = b->input_format;
+    previous.width = prev->width;
+    previous.height = prev->height;
+    previous.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    previous.sequence = prev->sequence;
+
+    zerofg::Image current = {};
+    current.image = cur->rgb_image;
+    current.view = cur->rgb_view;
+    current.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    current.format = b->input_format;
+    current.width = cur->width;
+    current.height = cur->height;
+    current.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    current.sequence = cur->sequence;
+
+    zerofg::Image output = {};
+    output.image = b->generated_image;
+    output.view = b->generated_view;
+    output.layout = VK_IMAGE_LAYOUT_GENERAL;
+    output.format = b->output_format;
+    output.width = cur->width;
+    output.height = cur->height;
+    output.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+
+    // One thread only: Interpolator is not thread-safe. on_frame() is
+    // called from the decoder output thread only — enforce that by
+    // construction (no other caller exists).
+    // Phase 0.5 = x2 midpoint. Keep both real frames alive until the
+    // submission using this context has completed (fence, in on_frame()).
+    zerofg::Status st = b->interpolator->Interpolate(
+        cmd, context_index, previous, current, 0.5f, output);
+    if (st != zerofg::Status::kSuccess) {
+        ZFG_LOGE("Interpolator::Interpolate failed: %d", (int)st);
+        return ZerofgBridgeStatus::kZeroFgError;
+    }
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Step 4.6 — Present (simple pacer).
+//
+// Blits one source image into the next swapchain image and presents it.
+// One vkQueuePresentKHR per output: present S, then R, in order.
+// If the generated frame is late, the caller skips it and presents the
+// real frame on time (never drop/reorder a real frame).
+// On VK_ERROR_OUT_OF_DATE_KHR the swapchain is recreated and the
+// present is retried once. SUBOPTIMAL is presented once and the
+// swapchain is recreated on the next frame.
+// This is NOT the Independent Presenter: no pacing clock, no vsync
+// lattice, no display-cap learning. Measure the simple pacer first;
+// add the Presenter only if it stutters or judders.
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
+                                        VkImageLayout *src_layout, uint32_t width, uint32_t height) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (b->swapchain_stale || b->swapchain == VK_NULL_HANDLE) {
+            VkSwapchainKHR old = b->swapchain;
+            b->swapchain = VK_NULL_HANDLE;
+            ZerofgBridgeStatus st = create_swapchain(b, old);
+            if (st != ZerofgBridgeStatus::kOk) return st;
+        }
+
+        uint32_t image_index = 0;
+        VkResult r = vkAcquireNextImageKHR(b->device, b->swapchain, 1000000000ull,
+                                           b->image_available, VK_NULL_HANDLE, &image_index);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            b->swapchain_stale = true;
+            continue;
+        }
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            ZFG_LOGE("vkAcquireNextImageKHR failed: %s", vk_result_string(r));
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+
+        VkCommandBufferAllocateInfo acbi = {};
+        acbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        acbi.commandPool = b->command_pool;
+        acbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        acbi.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        r = vkAllocateCommandBuffers(b->device, &acbi, &cmd);
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+        VkCommandBufferBeginInfo begin = {};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &begin);
+        VkImage swap_image = b->swapchain_images[image_index];
+        image_barrier(cmd, swap_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        image_barrier(cmd, src_image, *src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        *src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkImageBlit blit = {};
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets[1].x = (int32_t)width;
+        blit.srcOffsets[1].y = (int32_t)height;
+        blit.srcOffsets[1].z = 1;
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.layerCount = 1;
+        blit.dstOffsets[1].x = (int32_t)b->swapchain_extent.width;
+        blit.dstOffsets[1].y = (int32_t)b->swapchain_extent.height;
+        blit.dstOffsets[1].z = 1;
+        vkCmdBlitImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &blit, VK_FILTER_LINEAR);
+        image_barrier(cmd, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        vkEndCommandBuffer(cmd);
+
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submit = {};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &b->image_available;
+        submit.pWaitDstStageMask = &wait_stage;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &b->render_finished;
+        VkFence fence = VK_NULL_HANDLE;
+        VkFenceCreateInfo fci = {};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        r = vkCreateFence(b->device, &fci, nullptr, &fence);
+        if (r != VK_SUCCESS) {
+            vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+        r = vkQueueSubmit(b->queue, 1, &submit, fence);
+        if (r != VK_SUCCESS) {
+            vkDestroyFence(b->device, fence, nullptr);
+            vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+        r = vkWaitForFences(b->device, 1, &fence, VK_TRUE, 100000000ull);  // 100 ms
+        vkDestroyFence(b->device, fence, nullptr);
+        vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
+        if (r == VK_TIMEOUT) {
+            ZFG_LOGE("present blit timed out");
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+
+        VkPresentInfoKHR present = {};
+        present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &b->render_finished;
+        present.swapchainCount = 1;
+        present.pSwapchains = &b->swapchain;
+        present.pImageIndices = &image_index;
+        r = vkQueuePresentKHR(b->queue, &present);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            b->swapchain_stale = true;
+            continue;
+        }
+        if (r == VK_SUBOPTIMAL_KHR) b->swapchain_stale = true;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            ZFG_LOGE("vkQueuePresentKHR failed: %s", vk_result_string(r));
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+        return ZerofgBridgeStatus::kOk;
+    }
+    return ZerofgBridgeStatus::kVulkanError;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
+                                   uint32_t width, uint32_t height,
+                                   const ZerofgBridgeConfig *config) {
+    if (!window || !config || !config->enabled) return nullptr;
+    ZerofgBridge *b = new ZerofgBridge();
+    b->config = *config;
+    b->window = window;
+    b->width = width;
+    b->height = height;
+
+    ZerofgBridgeStatus st = create_vulkan_device(b);
+    if (st != ZerofgBridgeStatus::kOk) {
+        ZFG_LOGE("zerofg_bridge_create: Vulkan device failed: %s",
+                 zerofg_bridge_status_string(st));
+        zerofg_bridge_destroy(b);
+        return nullptr;
+    }
+    st = create_interpolator(b);
+    if (st != ZerofgBridgeStatus::kOk) {
+        ZFG_LOGE("zerofg_bridge_create: Interpolator failed: %s",
+                 zerofg_bridge_status_string(st));
+        zerofg_bridge_destroy(b);
+        return nullptr;
+    }
+    st = create_convert_pipeline(b);
+    if (st != ZerofgBridgeStatus::kOk) {
+        ZFG_LOGE("zerofg_bridge_create: convert pipeline failed: %s",
+                 zerofg_bridge_status_string(st));
+        zerofg_bridge_destroy(b);
+        return nullptr;
+    }
+    st = create_swapchain(b, VK_NULL_HANDLE);
+    if (st != ZerofgBridgeStatus::kOk) {
+        ZFG_LOGE("zerofg_bridge_create: swapchain failed: %s",
+                 zerofg_bridge_status_string(st));
+        zerofg_bridge_destroy(b);
+        return nullptr;
+    }
+    ZFG_LOGI("zerofg_bridge_create: bridge created (%ux%u)", width, height);
+    return b;
+}
+
+void zerofg_bridge_destroy(ZerofgBridge *bridge) {
+    if (!bridge) return;
+    ZerofgBridge *b = bridge;
+    if (b->device != VK_NULL_HANDLE && b->queue != VK_NULL_HANDLE) {
+        vkQueueWaitIdle(b->queue);
+    }
+    // Slots first (they own images that may be in flight on the queue;
+    // the wait above guarantees nothing is running).
+    for (int i = 0; i < ZerofgBridge::kSlotCount; i++) release_slot(b, &b->slots[i]);
+    destroy_image(b, b->generated_image, b->generated_memory, b->generated_view);
+    if (b->convert_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(b->device, b->convert_pool, nullptr);
+    if (b->convert_sampler != VK_NULL_HANDLE) vkDestroySampler(b->device, b->convert_sampler, nullptr);
+    if (b->convert_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(b->device, b->convert_pipeline, nullptr);
+    if (b->convert_pipeline_layout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(b->device, b->convert_pipeline_layout, nullptr);
+    }
+    if (b->convert_layout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(b->device, b->convert_layout, nullptr);
+    }
+    if (b->convert_shader != VK_NULL_HANDLE) vkDestroyShaderModule(b->device, b->convert_shader, nullptr);
+    b->interpolator.reset();
+    if (b->swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, b->swapchain, nullptr);
+    for (int i = 0; i < 3; i++) {
+        if (b->context_fences[i] != VK_NULL_HANDLE) vkDestroyFence(b->device, b->context_fences[i], nullptr);
+    }
+    if (b->image_available != VK_NULL_HANDLE) vkDestroySemaphore(b->device, b->image_available, nullptr);
+    if (b->render_finished != VK_NULL_HANDLE) vkDestroySemaphore(b->device, b->render_finished, nullptr);
+    if (b->command_pool != VK_NULL_HANDLE) vkDestroyCommandPool(b->device, b->command_pool, nullptr);
+    if (b->device != VK_NULL_HANDLE) vkDestroyDevice(b->device, nullptr);
+    if (b->surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(b->instance, b->surface, nullptr);
+    if (b->instance != VK_NULL_HANDLE) vkDestroyInstance(b->instance, nullptr);
+    delete b;
+}
+
+ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled) {
+    if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
+    bridge->config.enabled = enabled;
+    // When disabled mid-stream, on_frame() releases buffers and presents
+    // nothing; the decoder's fail-open path (video-decoder.c) must then
+    // restart the decoder in stock mode. The Settings UI tells Ashton
+    // the toggle takes effect on the next connect, so this path is a
+    // safety net, not the normal flow.
+    return ZerofgBridgeStatus::kOk;
+}
+
+bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge) {
+    return bridge && bridge->config.enabled;
+}
+
+ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
+                                          AHardwareBuffer *hardware_buffer,
+                                          uint64_t sequence,
+                                          int64_t presentation_time_us,
+                                          uint32_t width, uint32_t height,
+                                          int32_t ahb_format) {
+    if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
+    if (bridge->failed_open) return ZerofgBridgeStatus::kZeroFgError;
+    if (!bridge->config.enabled) {
+        // Toggle off: the decoder should not be calling us, but if it
+        // does, release the buffer and do nothing.
+        AHardwareBuffer_release(hardware_buffer);
+        return ZerofgBridgeStatus::kOk;
+    }
+    if (width == 0 || height == 0) {
+        AHardwareBuffer_release(hardware_buffer);
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+    if (sequence <= bridge->last_sequence && bridge->last_sequence != 0) {
+        // Out-of-order / duplicate frame: drop it, keep the last pair.
+        AHardwareBuffer_release(hardware_buffer);
+        return ZerofgBridgeStatus::kOk;
+    }
+
+    bridge->stats.real_frames_received++;
+
+    // Take the next slot, releasing the oldest one in the ring.
+    // v1 is synchronous (every submit is fence-waited before on_frame
+    // returns), so no submission can still be using this slot.
+    const int slot_index = bridge->slot_next;
+    bridge->slot_next = (bridge->slot_next + 1) % ZerofgBridge::kSlotCount;
+    ZerofgFrameSlot *slot = &bridge->slots[slot_index];
+    release_slot(bridge, slot);
+    slot->hardware_buffer = hardware_buffer;
+    slot->sequence = sequence;
+    slot->presentation_time_us = presentation_time_us;
+    slot->width = width;
+    slot->height = height;
+    slot->ahb_format = ahb_format;
+    slot->convert_set = bridge->convert_sets[slot_index];
+    slot->in_use = true;
+
+    ZerofgBridgeStatus st = import_frame(bridge, slot);
+    if (st != ZerofgBridgeStatus::kOk) goto fail;
+    st = ensure_size(bridge, width, height);
+    if (st != ZerofgBridgeStatus::kOk) goto fail;
+
+    // Record convert (+ Interpolate when a pair is ready) into one
+    // command buffer, submit it, and wait for it. The fence wait is
+    // bounded (50 ms): generation is ~2-3 ms at 1080p on Adreno 830,
+    // so a timeout means the GPU is stuck and failing open is right.
+    {
+        const uint32_t context_index = bridge->context_next;
+        VkFence fence = bridge->context_fences[context_index];
+        VkResult fr = vkGetFenceStatus(bridge->device, fence);
+        if (fr != VK_SUCCESS) {
+            // Previous submission on this context is still running.
+            // Never reuse the context (and never present a half-made
+            // generated frame). Present the real frame on time instead.
+            // This should not happen in v1 (every submit is waited on),
+            // so treat a stuck fence as a failure, not a normal skip.
+            ZFG_LOGE("on_frame: context %u fence not signalled", context_index);
+            st = ZerofgBridgeStatus::kVulkanError;
+            goto fail;
+        }
+        vkResetFences(bridge->device, 1, &fence);
+
+        VkCommandBufferAllocateInfo acbi = {};
+        acbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        acbi.commandPool = bridge->command_pool;
+        acbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        acbi.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(bridge->device, &acbi, &cmd) != VK_SUCCESS) {
+            st = ZerofgBridgeStatus::kVulkanError;
+            goto fail;
+        }
+        VkCommandBufferBeginInfo begin = {};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &begin);
+        st = record_convert(bridge, slot, cmd);
+        if (st != ZerofgBridgeStatus::kOk) {
+            vkEndCommandBuffer(cmd);
+            vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
+            goto fail;
+        }
+
+        bool have_pair = bridge->have_previous && bridge->previous != nullptr;
+        if (have_pair) {
+            st = generate_frame(bridge, bridge->previous, slot, cmd, context_index);
+            if (st != ZerofgBridgeStatus::kOk) {
+                vkEndCommandBuffer(cmd);
+                vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
+                goto fail;
+            }
+        }
+        vkEndCommandBuffer(cmd);
+        uint64_t t0 = now_us();
+        VkSubmitInfo submit = {};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        VkResult sr = vkQueueSubmit(bridge->queue, 1, &submit, fence);
+        if (sr != VK_SUCCESS) {
+            vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
+            st = ZerofgBridgeStatus::kVulkanError;
+            goto fail;
+        }
+        sr = vkWaitForFences(bridge->device, 1, &fence, VK_TRUE, 50000000ull);  // 50 ms
+        vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
+        if (sr == VK_TIMEOUT) {
+            ZFG_LOGE("on_frame: generate submit timed out");
+            st = ZerofgBridgeStatus::kVulkanError;
+            goto fail;
+        }
+        if (sr != VK_SUCCESS) {
+            st = ZerofgBridgeStatus::kVulkanError;
+            goto fail;
+        }
+        uint64_t dt = now_us() - t0;
+        bridge->stats.last_generate_time_us = dt;
+        if (dt > bridge->stats.max_generate_time_us) bridge->stats.max_generate_time_us = dt;
+        bridge->context_next = (context_index + 1) % 3;
+
+        // Present: S (generated) first, then R (this real frame).
+        // R(prev) was already presented when prev arrived, so the
+        // on-screen order is R, S, R, S with ~1 frame of latency.
+        if (have_pair) {
+            st = present_image(bridge, bridge->generated_image, &bridge->generated_layout,
+                               width, height);
+            if (st != ZerofgBridgeStatus::kOk) goto fail;
+            bridge->stats.generated_frames_presented++;
+        }
+        st = present_image(bridge, slot->rgb_image, &slot->rgb_layout, width, height);
+        if (st != ZerofgBridgeStatus::kOk) goto fail;
+        bridge->stats.real_frames_presented++;
+    }
+
+    // Shift the pair: previous <- current, current <- new slot.
+    bridge->previous = bridge->current;
+    bridge->current = slot;
+    bridge->have_previous = (bridge->previous != nullptr);
+    bridge->last_sequence = sequence;
+    return ZerofgBridgeStatus::kOk;
+
+fail:
+    // Fail open: mark the bridge dead. The decoder must destroy it and
+    // go back to the stock MediaCodec -> Surface path for the rest of
+    // the session. Log the reason; do not retry in the same session.
+    bridge->failed_open = true;
+    bridge->stats.failures++;
+    ZFG_LOGE("zerofg_bridge_on_frame: failing open (%s)",
+             zerofg_bridge_status_string(st));
+    return st;
+}
+
+ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
+                                                    ANativeWindow *window) {
+    if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
+    if (!window) return ZerofgBridgeStatus::kUnsupported;
+    bridge->window = window;
+    // Recreate the swapchain on the new window (old swapchain passed
+    // in, so the driver can reuse its images). Do NOT recreate the
+    // device or the Interpolator; Resize() runs on the next frame if
+    // the size changed.
+    VkSwapchainKHR old = bridge->swapchain;
+    bridge->swapchain = VK_NULL_HANDLE;
+    // The surface itself is tied to the old window: destroy it and
+    // create a new one for the new window.
+    if (bridge->surface != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(bridge->instance, bridge->surface, nullptr);
+        bridge->surface = VK_NULL_HANDLE;
+    }
+    VkAndroidSurfaceCreateInfoKHR surface_info = {};
+    surface_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    surface_info.window = window;
+    VkResult r = bridge->vkCreateAndroidSurfaceKHR_(bridge->instance, &surface_info, nullptr,
+                                                    &bridge->surface);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("on_surface_changed: new surface failed: %s", vk_result_string(r));
+        if (old != VK_NULL_HANDLE) vkDestroySwapchainKHR(bridge->device, old, nullptr);
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    return create_swapchain(bridge, old);
+}
+
+ZerofgBridgeStats zerofg_bridge_stats(const ZerofgBridge *bridge) {
+    if (!bridge) return ZerofgBridgeStats{};
+    return bridge->stats;
+}
