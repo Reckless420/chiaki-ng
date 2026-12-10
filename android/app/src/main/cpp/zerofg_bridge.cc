@@ -330,6 +330,28 @@ static bool ahb_format_info(int32_t ahb_format, AHBFormatInfo *out) {
     return false;
 }
 
+// Vulkan format -> plane view formats. Same table as
+// ahb_format_info(), keyed on the format the DRIVER reports for the
+// buffer (see import_frame). Only 2-plane 4:2:0 formats: the
+// conversion shader samples exactly two planes (Y + interleaved UV).
+static bool vk_format_info(VkFormat vk_format, AHBFormatInfo *out) {
+    if (vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
+        out->vk_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        out->plane0_format = VK_FORMAT_R8_UNORM;
+        out->plane1_format = VK_FORMAT_R8G8_UNORM;
+        out->is_10bit = false;
+        return true;
+    }
+    if (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {
+        out->vk_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        out->plane0_format = VK_FORMAT_R16_UNORM;
+        out->plane1_format = VK_FORMAT_R16G16_UNORM;
+        out->is_10bit = true;
+        return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Step 4.1 — Vulkan device. Follows INTEGRATION.md §1-2.
 // ---------------------------------------------------------------------------
@@ -939,12 +961,14 @@ static ZerofgBridgeStatus ensure_size(ZerofgBridge *b, uint32_t width, uint32_t 
 // ---------------------------------------------------------------------------
 
 static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
-    AHBFormatInfo fmt = {};
-    if (!ahb_format_info(slot->ahb_format, &fmt)) {
-        ZFG_LOGE("import_frame: unsupported AHB format %d", (int)slot->ahb_format);
-        return ZerofgBridgeStatus::kUnsupported;
-    }
-
+    // The gralloc format number is NOT the source of truth: on many
+    // phones the decoder hands out a vendor-private format (0x7FA30C06
+    // on Ashton's S25+, which rejected every frame as "unsupported"
+    // on 2026-12-10) while the driver happily reports a standard
+    // 2-plane Vulkan format for the same buffer. Query the driver
+    // first; only fall back to the gralloc-number table when it
+    // reports UNDEFINED. Both numbers are logged on failure so the
+    // next unknown format is diagnosable from the log alone.
     VkAndroidHardwareBufferFormatPropertiesANDROID format_props = {};
     format_props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
     VkAndroidHardwareBufferPropertiesANDROID props = {};
@@ -955,7 +979,20 @@ static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
         ZFG_LOGE("vkGetAndroidHardwareBufferPropertiesANDROID failed: %s", vk_result_string(r));
         return ZerofgBridgeStatus::kVulkanError;
     }
-    VkFormat image_format = format_props.format != VK_FORMAT_UNDEFINED ? format_props.format : fmt.vk_format;
+    AHBFormatInfo fmt = {};
+    VkFormat image_format = format_props.format;
+    if (image_format != VK_FORMAT_UNDEFINED) {
+        if (!vk_format_info(image_format, &fmt)) {
+            ZFG_LOGE("import_frame: unsupported Vulkan format %d for AHB format %d", (int)image_format, (int)slot->ahb_format);
+            return ZerofgBridgeStatus::kUnsupported;
+        }
+    } else if (!ahb_format_info(slot->ahb_format, &fmt)) {
+        ZFG_LOGE("import_frame: unsupported AHB format %d (driver format undefined)", (int)slot->ahb_format);
+        return ZerofgBridgeStatus::kUnsupported;
+    } else {
+        image_format = fmt.vk_format;
+    }
+    slot->import_is_10bit = fmt.is_10bit;
 
     VkExternalMemoryImageCreateInfo external = {};
     external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
@@ -1083,12 +1120,13 @@ static ZerofgBridgeStatus record_convert(ZerofgBridge *b, ZerofgFrameSlot *slot,
     image_barrier(cmd, slot->rgb_image, slot->rgb_layout, VK_IMAGE_LAYOUT_GENERAL);
     slot->rgb_layout = VK_IMAGE_LAYOUT_GENERAL;
 
-    AHBFormatInfo fmt = {};
-    ahb_format_info(slot->ahb_format, &fmt);
+    // Bit depth comes from the format the frame was actually imported
+    // with (see import_frame), not the gralloc format number: on some
+    // phones the two disagree.
     YuvPushConstants pc = {};
     pc.width = slot->width;
     pc.height = slot->height;
-    if (fmt.is_10bit) {
+    if (slot->import_is_10bit) {
         pc.y_black = 64.0f / 1023.0f;
         pc.y_range = 876.0f / 1023.0f;
         pc.uv_center = 512.0f / 1023.0f;
