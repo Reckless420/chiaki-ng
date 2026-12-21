@@ -59,6 +59,38 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	private val capturedTouchHandler = Handler(Looper.getMainLooper())
 	private val capturedTouchLiftRunnable = Runnable { liftCapturedTouch() }
 
+	// Generic-motion fallback only (pointer capture did not engage):
+	// AXIS_X/AXIS_Y there are the cursor's absolute position, not
+	// deltas, so remember the previous position and diff against
+	// it. Null until the first fallback event, which is ignored
+	// (there is nothing to diff against yet). Reset whenever the
+	// touch lifts or capture is cleared, so a re-entry at a
+	// different cursor spot cannot jump the touch.
+	private var fallbackPrevX: Float? = null
+	private var fallbackPrevY: Float? = null
+
+	// Exact source match, not a mask: the SOURCE_* constants pack
+	// class bits (pointer/trackball/position) in the low byte, so
+	// OR-ing them and masking also matched touchscreen and stylus
+	// (shared pointer class bit) and trackball (shared trackball
+	// class bit), hijacking their hover/move events as touchpad
+	// input.
+	private fun isTouchpadPointerSource(source: Int): Boolean =
+		source == InputDevice.SOURCE_MOUSE ||
+			source == InputDevice.SOURCE_MOUSE_RELATIVE ||
+			source == InputDevice.SOURCE_TOUCHPAD
+
+	// Post the stillness lift unless the touchpad button is being
+	// held (click-and-hold/drag): lifting then would drop the
+	// button and the touch mid-hold. The release handler posts
+	// the lift again once the button is up.
+	private fun scheduleCapturedTouchLift()
+	{
+		capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+		if(capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD == 0U)
+			capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
+	}
+
 	private fun liftCapturedTouch()
 	{
 		capturedTouchId?.let { capturedTouchpadState.stopTouch(it) }
@@ -70,6 +102,8 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	fun clearCapturedTouchpad()
 	{
 		capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+		fallbackPrevX = null
+		fallbackPrevY = null
 		liftCapturedTouch()
 	}
 
@@ -77,7 +111,11 @@ class StreamInput(val context: Context, val preferences: Preferences)
 	// in StreamActivity.setupPointerCapture) while pointer capture is
 	// active. Returns true when the event was consumed as
 	// PS touchpad input (so it never reaches the UI as a mouse click).
-	fun onCapturedPointerEvent(event: MotionEvent): Boolean
+	// fromGenericMotionFallback: true when routed here from
+	// onGenericMotionEvent because pointer capture did not
+	// engage. Only the AXIS_X/AXIS_Y handling differs (absolute
+	// cursor position there, deltas under capture).
+	fun onCapturedPointerEvent(event: MotionEvent, fromGenericMotionFallback: Boolean = false): Boolean
 	{
 		// Accept every pointer source Android may deliver captured
 		// DS4-touchpad events with. The old check required
@@ -85,26 +123,57 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		// arrive as SOURCE_MOUSE_RELATIVE (and some builds report
 		// the DS4 touchpad as SOURCE_TOUCHPAD), so every event was
 		// rejected here and the touchpad did nothing at all while
-		// capture hid the cursor (2026-12-20 test).
-		val pointerSources = InputDevice.SOURCE_MOUSE or
-			InputDevice.SOURCE_MOUSE_RELATIVE or
-			InputDevice.SOURCE_TOUCHPAD
-		if(event.source and pointerSources == 0)
+		// capture hid the cursor (2026-12-20 test). Exact matches
+		// only — see isTouchpadPointerSource.
+		if(!isTouchpadPointerSource(event.source))
 			return false
 		when(event.actionMasked)
 		{
 			MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE ->
 			{
 				// Relative axes are the captured-pointer contract;
-				// fall back to X/Y deltas if a build reports the
-				// movement there instead (both zero = no move).
+				// fall back to X/Y if a build reports the movement
+				// there instead (both zero = no move).
 				var dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
 				var dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
 				if(dx == 0f && dy == 0f)
 				{
-					dx = event.getAxisValue(MotionEvent.AXIS_X)
-					dy = event.getAxisValue(MotionEvent.AXIS_Y)
+					if(fromGenericMotionFallback)
+					{
+						// Fallback X/Y are the cursor's absolute
+						// position, not deltas: diff against the
+						// previous event. The first event has no
+						// previous position, so ignore it instead
+						// of slamming the touch to an edge.
+						val absX = event.getAxisValue(MotionEvent.AXIS_X)
+						val absY = event.getAxisValue(MotionEvent.AXIS_Y)
+						val prevX = fallbackPrevX
+						val prevY = fallbackPrevY
+						fallbackPrevX = absX
+						fallbackPrevY = absY
+						if(prevX == null || prevY == null)
+							return true
+						dx = absX - prevX
+						dy = absY - prevY
+					}
+					else
+					{
+						dx = event.getAxisValue(MotionEvent.AXIS_X)
+						dy = event.getAxisValue(MotionEvent.AXIS_Y)
+					}
 				}
+				else if(fromGenericMotionFallback)
+				{
+					// Keep the absolute tracker current so a later
+					// X/Y-only event diffs from here, not from a
+					// stale spot.
+					fallbackPrevX = event.getAxisValue(MotionEvent.AXIS_X)
+					fallbackPrevY = event.getAxisValue(MotionEvent.AXIS_Y)
+				}
+				// No movement in the fallback must not start a
+				// touch (or keep one alive) on its own.
+				if(fromGenericMotionFallback && dx == 0f && dy == 0f)
+					return true
 				capturedTouchX = (capturedTouchX + dx).coerceIn(0f, (ControllerState.TOUCHPAD_WIDTH - 1u).toFloat())
 				capturedTouchY = (capturedTouchY + dy).coerceIn(0f, (ControllerState.TOUCHPAD_HEIGHT - 1u).toFloat())
 				val x = capturedTouchX.toUInt().toUShort()
@@ -113,19 +182,31 @@ class StreamInput(val context: Context, val preferences: Preferences)
 					capturedTouchId = capturedTouchpadState.startTouch(x, y)
 				else
 					capturedTouchpadState.setTouchPos(capturedTouchId!!, x, y)
-				capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
-				capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
+				scheduleCapturedTouchLift()
 				controllerStateUpdated()
 				return true
 			}
 			// Touchpad click: captured mode documents
 			// ACTION_BUTTON_PRESS/RELEASE, but some builds deliver
 			// ACTION_DOWN/UP for the primary button instead.
-			// Handle both so the click always lands.
+			// Handle both so the click always lands, but only for
+			// the primary button: right/middle clicks must not
+			// register as touchpad clicks. actionButton is only
+			// set for BUTTON_PRESS/RELEASE; for DOWN the pressed
+			// button is in buttonState.
 			MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_DOWN ->
 			{
-				if(event.actionMasked == MotionEvent.ACTION_DOWN ||
-					event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				if(fromGenericMotionFallback)
+				{
+					fallbackPrevX = event.getAxisValue(MotionEvent.AXIS_X)
+					fallbackPrevY = event.getAxisValue(MotionEvent.AXIS_Y)
+				}
+				val isPrimary = if(event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
+					event.actionButton == MotionEvent.BUTTON_PRIMARY
+				else
+					event.buttonState and MotionEvent.BUTTON_PRIMARY != 0 ||
+						event.actionButton == MotionEvent.BUTTON_PRIMARY
+				if(isPrimary)
 				{
 					// A click is also a touch at the current spot.
 					if(capturedTouchId == null)
@@ -141,16 +222,40 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			}
 			MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP ->
 			{
-				if(event.actionMasked == MotionEvent.ACTION_UP ||
-					event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				if(fromGenericMotionFallback)
+				{
+					fallbackPrevX = event.getAxisValue(MotionEvent.AXIS_X)
+					fallbackPrevY = event.getAxisValue(MotionEvent.AXIS_Y)
+				}
+				// For ACTION_UP, buttonState is the state after the
+				// release, so the primary bit is already clear:
+				// only treat it as our release if we accepted the
+				// matching primary press (button held) and primary
+				// is no longer down (an UP for a right/middle
+				// button while primary stays held keeps the hold).
+				val isPrimary = if(event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE)
+					event.actionButton == MotionEvent.BUTTON_PRIMARY
+				else
+					capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD != 0U &&
+						event.buttonState and MotionEvent.BUTTON_PRIMARY == 0
+				if(isPrimary)
 				{
 					capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
-					capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
-					capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
+					scheduleCapturedTouchLift()
 					controllerStateUpdated()
 					return true
 				}
 				return false
+			}
+			// Capture lost / pointer left without a release:
+			// lift now, otherwise the touch and button stick.
+			MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_HOVER_EXIT ->
+			{
+				capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+				fallbackPrevX = null
+				fallbackPrevY = null
+				liftCapturedTouch()
+				return true
 			}
 			else -> return false
 		}
@@ -294,12 +399,9 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		// the same touchpad handling and consume them so they never
 		// click on-screen controls. (Cursor may still be visible in
 		// this fallback; capture is the primary path.)
-		val pointerSources = InputDevice.SOURCE_MOUSE or
-			InputDevice.SOURCE_MOUSE_RELATIVE or
-			InputDevice.SOURCE_TOUCHPAD
-		if(event.source and pointerSources != 0 &&
+		if(isTouchpadPointerSource(event.source) &&
 			event.source and InputDevice.SOURCE_CLASS_JOYSTICK == 0)
-			return onCapturedPointerEvent(event)
+			return onCapturedPointerEvent(event, fromGenericMotionFallback = true)
 		if(event.source and InputDevice.SOURCE_CLASS_JOYSTICK != InputDevice.SOURCE_CLASS_JOYSTICK)
 			return false
 		fun Float.signedAxis() = (this * Short.MAX_VALUE).toInt().toShort()
