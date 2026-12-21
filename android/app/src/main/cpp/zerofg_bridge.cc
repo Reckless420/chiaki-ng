@@ -23,9 +23,11 @@
 // What is deliberately NOT here (see IMPLEMENTATION-PLAN.md):
 //   - ZeroFG's Independent Presenter (simple pacer first, measure it).
 //   - GPU priority (add after the first working build).
-//   - x3/x4 (x2 only). Async submission: v1 submits and waits for each
-//     fence before presenting (synchronous, simple, correct). The
-//     Presenter / async path is the later optimisation.
+//   - x3/x4 (x2 only).
+// Async submission (2026-12-20 latency pass): convert+interpolate and
+// present blits are submitted without fence waits; fences are waited
+// only on ring/context/slot reuse. S/R presents are paced to even
+// display intervals. Still not the Independent Presenter.
 //
 // Build notes:
 //   - C++20 (ZeroFG declares cxx_std_20 PUBLIC). The rest of chiaki-jni
@@ -50,6 +52,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "yuv2rgb_spirv.h"
@@ -130,8 +134,22 @@ struct ZerofgBridge {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
     VkExtent2D swapchain_extent{0, 0};
+    VkPresentModeKHR swapchain_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    VkSurfaceTransformFlagBitsKHR swapchain_pre_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkSurfaceTransformFlagBitsKHR swapchain_current_transform =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     std::vector<VkImage> swapchain_images;
     bool swapchain_stale = false;
+    uint64_t swapchain_skips = 0;  // unchanged recreates skipped (see below)
+
+    // Serialises on_frame (decoder thread) against on_surface_changed
+    // (UI thread) and destroy. Previously a surface change could
+    // vkQueueWaitIdle + recreate the swapchain while the decoder
+    // thread was mid-present; with the skip-unchanged fast path the
+    // common surfaceChanged call now just takes this lock, compares
+    // caps, and returns.
+    std::mutex mutex;
 
     // YUV -> RGB conversion (yuv2rgb.comp).
     VkShaderModule convert_shader = VK_NULL_HANDLE;
@@ -189,10 +207,54 @@ struct ZerofgBridge {
     VkFence context_fences[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t context_next = 0;
 
-    // Present semaphores (one pair, reused sequentially — every present
-    // submit is fence-waited before the next cycle starts).
-    VkSemaphore image_available = VK_NULL_HANDLE;
-    VkSemaphore render_finished = VK_NULL_HANDLE;
+    // Async present ring: 4 independent acquire/blit/present slots.
+    // Each slot owns its command buffer, semaphore pair and fence;
+    // the CPU only waits a slot's fence when the ring wraps back to
+    // it (4 presents later), so steady-state presents never block on
+    // the GPU. Binary semaphores are never reused while pending
+    // because each slot's fence proves its last present finished
+    // before the slot (and its semaphores) are used again.
+    struct PresentSlot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore image_available = VK_NULL_HANDLE;
+        VkSemaphore render_finished = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool in_flight = false;
+    };
+    static constexpr int kPresentSlotCount = 4;
+    PresentSlot present_slots[kPresentSlotCount];
+    int present_next = 0;
+
+    // Per-slot generate fence: the context fence of the submission
+    // that last used this frame slot. Waited before the slot's
+    // imported image / descriptor set / RGB image are touched again.
+    VkFence slot_fences[kSlotCount] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkCommandBuffer context_cmds[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+
+    // GPU timestamps: 4 queries per frame context (convert start/end,
+    // interpolate end; query 3 spare). Read back when the context is
+    // reused and its fence has signalled. Disabled if the queue
+    // family reports timestampValidBits == 0.
+    VkQueryPool timestamp_pool = VK_NULL_HANDLE;
+    float timestamp_period_ns = 0.0f;
+    bool timestamps_ok = false;
+    bool context_timestamps_pending[3] = {false, false, false};
+
+    // Timing window (reset every 300 presented real frames, logged
+    // to the session log). All values microseconds unless noted.
+    struct TimingWindow {
+        uint64_t frames = 0;
+        uint64_t convert_sum = 0, convert_max = 0, convert_n = 0;
+        uint64_t interp_sum = 0, interp_max = 0, interp_n = 0;
+        uint64_t present_wait_sum = 0, present_wait_max = 0;
+        uint64_t arrival_present_sum = 0, arrival_present_max = 0;
+        uint64_t interval_sum = 0, interval_n = 0;
+        uint64_t pacing_sleep_sum = 0;
+    };
+    TimingWindow timing;
+    uint64_t last_arrival_us = 0;
+    uint64_t interval_ema_us = 0;       // smoothed input frame interval
+    uint64_t last_real_present_us = 0;  // when R was last queued to present
 
     bool failed_open = false;
     ZerofgBridgeStats stats;
@@ -336,16 +398,40 @@ static void destroy_image(ZerofgBridge *b, VkImage image, VkDeviceMemory memory,
 static void release_slot(ZerofgBridge *b, ZerofgFrameSlot *slot) {
     if (!slot || !slot->in_use) return;
     // Order: views first, then image, then memory, then the buffer.
-    // The RGB image is destroyed here too (it belongs to the slot).
+    // The RGB image is KEPT across slot reuse (record_convert only
+    // recreates it on a size change): destroying + reallocating a
+    // 720p/1080p image every frame was pure allocator churn in the
+    // hot path. Caller must have waited the slot's generate fence
+    // first (async path) so nothing in flight still reads it.
     // The descriptor set is pool-allocated and is NOT freed here; it is
     // re-written on the next use of this slot.
     if (slot->y_view != VK_NULL_HANDLE) vkDestroyImageView(b->device, slot->y_view, nullptr);
     if (slot->uv_view != VK_NULL_HANDLE) vkDestroyImageView(b->device, slot->uv_view, nullptr);
     if (slot->imported_image != VK_NULL_HANDLE) vkDestroyImage(b->device, slot->imported_image, nullptr);
     if (slot->imported_memory != VK_NULL_HANDLE) vkFreeMemory(b->device, slot->imported_memory, nullptr);
-    destroy_image(b, slot->rgb_image, slot->rgb_memory, slot->rgb_view);
     if (slot->hardware_buffer) AHardwareBuffer_release(slot->hardware_buffer);
+    VkImage rgb_image = slot->rgb_image;
+    VkImageView rgb_view = slot->rgb_view;
+    VkDeviceMemory rgb_memory = slot->rgb_memory;
+    VkImageLayout rgb_layout = slot->rgb_layout;
+    uint32_t rgb_width = slot->rgb_width;
+    uint32_t rgb_height = slot->rgb_height;
     *slot = ZerofgFrameSlot{};
+    slot->rgb_image = rgb_image;
+    slot->rgb_view = rgb_view;
+    slot->rgb_memory = rgb_memory;
+    slot->rgb_layout = rgb_layout;
+    slot->rgb_width = rgb_width;
+    slot->rgb_height = rgb_height;
+}
+
+// Full teardown of a slot including its kept RGB image (destroy only).
+static void destroy_slot(ZerofgBridge *b, ZerofgFrameSlot *slot) {
+    release_slot(b, slot);
+    destroy_image(b, slot->rgb_image, slot->rgb_memory, slot->rgb_view);
+    slot->rgb_image = VK_NULL_HANDLE;
+    slot->rgb_view = VK_NULL_HANDLE;
+    slot->rgb_memory = VK_NULL_HANDLE;
 }
 
 // AHB format -> Vulkan multi-plane format + plane view formats.
@@ -629,7 +715,7 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     }
 
     // One fence per frame context, created signalled so the first use
-    // never waits. One semaphore pair for acquire/present.
+    // never waits. Present ring: one semaphore pair + fence per slot.
     for (int i = 0; i < 3; i++) {
         VkFenceCreateInfo fci = {};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -639,10 +725,44 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     }
     VkSemaphoreCreateInfo sci = {};
     sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    r = vkCreateSemaphore(b->device, &sci, nullptr, &b->image_available);
-    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
-    r = vkCreateSemaphore(b->device, &sci, nullptr, &b->render_finished);
-    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    for (int i = 0; i < ZerofgBridge::kPresentSlotCount; i++) {
+        auto &ps = b->present_slots[i];
+        r = vkCreateSemaphore(b->device, &sci, nullptr, &ps.image_available);
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+        r = vkCreateSemaphore(b->device, &sci, nullptr, &ps.render_finished);
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+        VkFenceCreateInfo fci = {};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        r = vkCreateFence(b->device, &fci, nullptr, &ps.fence);
+        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // GPU timestamp pool for convert/interpolate timing. Optional:
+    // if the queue cannot timestamp, timing logs show convert/interp
+    // as unavailable and everything else still works.
+    {
+        VkPhysicalDeviceProperties props = {};
+        vkGetPhysicalDeviceProperties(b->physical_device, &props);
+        b->timestamp_period_ns = props.limits.timestampPeriod;
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(b->physical_device, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(b->physical_device, &qf_count, qfs.data());
+        bool queue_timestamps = b->queue_family_index < qf_count &&
+                                qfs[b->queue_family_index].timestampValidBits > 0;
+        if (queue_timestamps && b->timestamp_period_ns > 0.0f) {
+            VkQueryPoolCreateInfo qpci = {};
+            qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 12;  // 3 contexts x 4
+            if (vkCreateQueryPool(b->device, &qpci, nullptr, &b->timestamp_pool) == VK_SUCCESS) {
+                b->timestamps_ok = true;
+            }
+        }
+        ZFG_LOGI("GPU timestamps: %s (period %.1f ns)",
+                 b->timestamps_ok ? "on" : "off", (double)b->timestamp_period_ns);
+    }
 
     return ZerofgBridgeStatus::kOk;
 }
@@ -703,6 +823,18 @@ static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
         }
     }
     b->interpolator_ready = false;
+    // Ghosting note (2026-12-20): kReallyZero IS the ZeroFG 1.3
+    // engine — HUD S.H.I.E.L.D., Motion R.A.N.G.E. (the character
+    // halo fix) and Clean S.C.O.U.T. are always-on core mechanisms,
+    // not CreateInfo knobs; there is no quality/perf field to tune
+    // in the 1.3 API. Mode::kZero is the legacy 1.1 layered engine
+    // (3-5x the GPU cost, worse lab scores than 1.2/1.3) — do not
+    // switch to it for ghosting. Phase stays 0.5, input is the full
+    // stream resolution (see generate_frame).
+    ZFG_LOGI("interpolator ready: mode kReallyZero (ZeroFG 1.3 engine), "
+             "backend %s, phase 0.5, contexts %u",
+             info.backend == zerofg::Backend::kCompat ? "kCompat" : "kAuto",
+             info.frame_context_count);
     return ZerofgBridgeStatus::kOk;
 }
 
@@ -789,6 +921,39 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
                  "falling back to currentTransform 0x%x",
                  (unsigned)caps.supportedTransforms, (unsigned)caps.currentTransform);
     }
+    // Skip-unchanged fast path. surfaceChanged fires constantly in
+    // landscape on the S25+ (Ashton's 2026-12-20 log: ~2 identical
+    // recreates per real frame, 11k+ in one session), each one a
+    // vkQueueWaitIdle + destroy/create in the middle of playback —
+    // a hitch and latency source all by itself. If the existing
+    // swapchain already matches extent/format/mode/transforms and
+    // is not stale, keep it and return. Rotation changes the
+    // extent/transform, so real changes still recreate below.
+    if (old_swapchain != VK_NULL_HANDLE && !b->swapchain_stale &&
+        extent.width == b->swapchain_extent.width &&
+        extent.height == b->swapchain_extent.height &&
+        chosen.format == b->swapchain_format &&
+        present_mode == b->swapchain_present_mode &&
+        pre_transform == b->swapchain_pre_transform &&
+        caps.currentTransform == b->swapchain_current_transform) {
+        b->swapchain = old_swapchain;
+        b->swapchain_skips++;
+        if (b->swapchain_skips == 1 || b->swapchain_skips % 1000 == 0) {
+            ZFG_LOGI("create_swapchain: unchanged (%ux%u), skipping recreate (skips %llu)",
+                     extent.width, extent.height,
+                     (unsigned long long)b->swapchain_skips);
+        }
+        return ZerofgBridgeStatus::kOk;
+    }
+
+    // Real recreate: drain the queue first so no async present blit
+    // is still reading/writing the old swapchain's images when it is
+    // retired/destroyed. Rare now (rotation, OUT_OF_DATE), so the
+    // wait is acceptable; the per-frame path above never waits.
+    if (old_swapchain != VK_NULL_HANDLE && b->queue != VK_NULL_HANDLE) {
+        vkQueueWaitIdle(b->queue);
+    }
+
     ZFG_LOGI("create_swapchain: stream %ux%u window %dx%d currentExtent %ux%u extent %ux%u "
              "currentTransform 0x%x preTransform 0x%x supportedTransforms 0x%x recreate=%d",
              b->width, b->height, ANativeWindow_getWidth(b->window),
@@ -829,6 +994,9 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
 
     b->swapchain_format = chosen.format;
     b->swapchain_extent = extent;
+    b->swapchain_present_mode = present_mode;
+    b->swapchain_pre_transform = pre_transform;
+    b->swapchain_current_transform = caps.currentTransform;
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(b->device, b->swapchain, &count, nullptr);
     b->swapchain_images.resize(count);
@@ -1236,6 +1404,10 @@ static ZerofgBridgeStatus ensure_size(ZerofgBridge *b, uint32_t width, uint32_t 
     if (b->interpolator_ready && b->width == width && b->height == height) {
         return ZerofgBridgeStatus::kOk;
     }
+    // Size change reallocates the generated image + interpolator
+    // resources; with async submission, drain first so nothing in
+    // flight still references the old ones. First frame / rare.
+    if (b->queue != VK_NULL_HANDLE) vkQueueWaitIdle(b->queue);
     ZerofgBridgeStatus st = ensure_generated_image(b, width, height);
     if (st != ZerofgBridgeStatus::kOk) return st;
     zerofg::Status rs = b->interpolator->Resize(width, height, b->input_format, b->output_format);
@@ -1616,8 +1788,10 @@ static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
 //
 // Blits one source image into the next swapchain image and presents it.
 // One vkQueuePresentKHR per output: present S, then R, in order.
-// If the generated frame is late, the caller skips it and presents the
-// real frame on time (never drop/reorder a real frame).
+// Async: submits are not fence-waited here (see present ring); the
+// caller paces R to the midpoint between real frames so S and R get
+// even display time instead of R replacing S in the MAILBOX before
+// S is ever shown (uneven cadence reads as ghosting/judder).
 // On VK_ERROR_OUT_OF_DATE_KHR the swapchain is recreated and the
 // present is retried once. SUBOPTIMAL is presented once and the
 // swapchain is recreated on the next frame.
@@ -1636,9 +1810,38 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
             if (st != ZerofgBridgeStatus::kOk) return st;
         }
 
+        // Async ring slot: only wait when the ring wraps back to a
+        // slot whose previous present may still be in flight (4
+        // presents ago — in steady state it has long finished, so
+        // this wait is ~0 and is measured into present-wait timing).
+        auto &ps = b->present_slots[b->present_next];
+        b->present_next = (b->present_next + 1) % ZerofgBridge::kPresentSlotCount;
+        if (ps.in_flight) {
+            uint64_t wait_t0 = now_us();
+            VkResult wr = vkWaitForFences(b->device, 1, &ps.fence, VK_TRUE, 100000000ull);
+            uint64_t wait_dt = now_us() - wait_t0;
+            b->timing.present_wait_sum += wait_dt;
+            if (wait_dt > b->timing.present_wait_max) b->timing.present_wait_max = wait_dt;
+            if (wr == VK_TIMEOUT) {
+                ZFG_LOGE("present slot fence timed out");
+                return ZerofgBridgeStatus::kVulkanError;
+            }
+            if (wr != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+            ps.in_flight = false;
+            if (ps.cmd != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(b->device, b->command_pool, 1, &ps.cmd);
+                ps.cmd = VK_NULL_HANDLE;
+            }
+        }
+        vkResetFences(b->device, 1, &ps.fence);
+
         uint32_t image_index = 0;
+        uint64_t acquire_t0 = now_us();
         VkResult r = vkAcquireNextImageKHR(b->device, b->swapchain, 1000000000ull,
-                                           b->image_available, VK_NULL_HANDLE, &image_index);
+                                           ps.image_available, VK_NULL_HANDLE, &image_index);
+        uint64_t acquire_dt = now_us() - acquire_t0;
+        b->timing.present_wait_sum += acquire_dt;
+        if (acquire_dt > b->timing.present_wait_max) b->timing.present_wait_max = acquire_dt;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             b->swapchain_stale = true;
             continue;
@@ -1714,43 +1917,36 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         vkEndCommandBuffer(cmd);
 
+        // Submit and present WITHOUT waiting. Ordering safety: this
+        // blit is submitted to the same queue after the
+        // convert+interpolate submission that produced src_image,
+        // so GPU execution is ordered; the layout barrier above
+        // (compute/transfer write -> transfer read, chosen from the
+        // tracked src layout) provides the memory dependency. The
+        // present waits render_finished; the slot fence (signalled
+        // when the blit completes) is only waited on ring reuse.
         VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo submit = {};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.waitSemaphoreCount = 1;
-        submit.pWaitSemaphores = &b->image_available;
+        submit.pWaitSemaphores = &ps.image_available;
         submit.pWaitDstStageMask = &wait_stage;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
         submit.signalSemaphoreCount = 1;
-        submit.pSignalSemaphores = &b->render_finished;
-        VkFence fence = VK_NULL_HANDLE;
-        VkFenceCreateInfo fci = {};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        r = vkCreateFence(b->device, &fci, nullptr, &fence);
+        submit.pSignalSemaphores = &ps.render_finished;
+        r = vkQueueSubmit(b->queue, 1, &submit, ps.fence);
         if (r != VK_SUCCESS) {
             vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
             return ZerofgBridgeStatus::kVulkanError;
         }
-        r = vkQueueSubmit(b->queue, 1, &submit, fence);
-        if (r != VK_SUCCESS) {
-            vkDestroyFence(b->device, fence, nullptr);
-            vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
-            return ZerofgBridgeStatus::kVulkanError;
-        }
-        r = vkWaitForFences(b->device, 1, &fence, VK_TRUE, 100000000ull);  // 100 ms
-        vkDestroyFence(b->device, fence, nullptr);
-        vkFreeCommandBuffers(b->device, b->command_pool, 1, &cmd);
-        if (r == VK_TIMEOUT) {
-            ZFG_LOGE("present blit timed out");
-            return ZerofgBridgeStatus::kVulkanError;
-        }
-        if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+        ps.cmd = cmd;
+        ps.in_flight = true;
 
         VkPresentInfoKHR present = {};
         present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         present.waitSemaphoreCount = 1;
-        present.pWaitSemaphores = &b->render_finished;
+        present.pWaitSemaphores = &ps.render_finished;
         present.swapchainCount = 1;
         present.pSwapchains = &b->swapchain;
         present.pImageIndices = &image_index;
@@ -1824,12 +2020,13 @@ ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
 void zerofg_bridge_destroy(ZerofgBridge *bridge) {
     if (!bridge) return;
     ZerofgBridge *b = bridge;
+    std::lock_guard<std::mutex> lock(b->mutex);
     if (b->device != VK_NULL_HANDLE && b->queue != VK_NULL_HANDLE) {
         vkQueueWaitIdle(b->queue);
     }
     // Slots first (they own images that may be in flight on the queue;
     // the wait above guarantees nothing is running).
-    for (int i = 0; i < ZerofgBridge::kSlotCount; i++) release_slot(b, &b->slots[i]);
+    for (int i = 0; i < ZerofgBridge::kSlotCount; i++) destroy_slot(b, &b->slots[i]);
     destroy_image(b, b->generated_image, b->generated_memory, b->generated_view);
     if (b->convert_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(b->device, b->convert_pool, nullptr);
     if (b->convert_sampler != VK_NULL_HANDLE) vkDestroySampler(b->device, b->convert_sampler, nullptr);
@@ -1862,12 +2059,28 @@ void zerofg_bridge_destroy(ZerofgBridge *bridge) {
     for (int i = 0; i < 3; i++) {
         if (b->context_fences[i] != VK_NULL_HANDLE) vkDestroyFence(b->device, b->context_fences[i], nullptr);
     }
-    if (b->image_available != VK_NULL_HANDLE) vkDestroySemaphore(b->device, b->image_available, nullptr);
-    if (b->render_finished != VK_NULL_HANDLE) vkDestroySemaphore(b->device, b->render_finished, nullptr);
+    for (int i = 0; i < ZerofgBridge::kPresentSlotCount; i++) {
+        auto &ps = b->present_slots[i];
+        if (ps.image_available != VK_NULL_HANDLE) vkDestroySemaphore(b->device, ps.image_available, nullptr);
+        if (ps.render_finished != VK_NULL_HANDLE) vkDestroySemaphore(b->device, ps.render_finished, nullptr);
+        if (ps.fence != VK_NULL_HANDLE) vkDestroyFence(b->device, ps.fence, nullptr);
+    }
+    if (b->timestamp_pool != VK_NULL_HANDLE) vkDestroyQueryPool(b->device, b->timestamp_pool, nullptr);
+    for (int i = 0; i < 3; i++) {
+        if (b->context_cmds[i] != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(b->device, b->command_pool, 1, &b->context_cmds[i]);
+        }
+    }
+    for (int i = 0; i < ZerofgBridge::kPresentSlotCount; i++) {
+        if (b->present_slots[i].cmd != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(b->device, b->command_pool, 1, &b->present_slots[i].cmd);
+        }
+    }
     if (b->command_pool != VK_NULL_HANDLE) vkDestroyCommandPool(b->device, b->command_pool, nullptr);
     if (b->device != VK_NULL_HANDLE) vkDestroyDevice(b->device, nullptr);
     if (b->surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(b->instance, b->surface, nullptr);
     if (b->instance != VK_NULL_HANDLE) vkDestroyInstance(b->instance, nullptr);
+    lock.unlock();  // mutex lives inside the bridge; release before delete
     delete b;
     g_log_fn = nullptr;
     g_log_user = nullptr;
@@ -1875,6 +2088,7 @@ void zerofg_bridge_destroy(ZerofgBridge *bridge) {
 
 ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled) {
     if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
+    std::lock_guard<std::mutex> lock(bridge->mutex);
     bridge->config.enabled = enabled;
     // When disabled mid-stream, on_frame() releases buffers and presents
     // nothing; the decoder's fail-open path (video-decoder.c) must then
@@ -1895,7 +2109,12 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                                           uint32_t width, uint32_t height,
                                           int32_t ahb_format) {
     if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
-    if (bridge->failed_open) return ZerofgBridgeStatus::kZeroFgError;
+    std::lock_guard<std::mutex> lock(bridge->mutex);
+    const uint64_t arrival_us = now_us();
+    if (bridge->failed_open) {
+        AHardwareBuffer_release(hardware_buffer);
+        return ZerofgBridgeStatus::kZeroFgError;
+    }
     if (!bridge->config.enabled) {
         // Toggle off: the decoder should not be calling us, but if it
         // does, release the buffer and do nothing.
@@ -1914,12 +2133,47 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
 
     bridge->stats.real_frames_received++;
 
+    // Input interval (for pacing + timing log). EMA so one network
+    // hiccup does not wreck the pace; clamped to sane stream rates.
+    if (bridge->last_arrival_us != 0) {
+        uint64_t interval = arrival_us - bridge->last_arrival_us;
+        if (interval >= 4000 && interval <= 100000) {
+            bridge->interval_ema_us = bridge->interval_ema_us == 0
+                ? interval
+                : (bridge->interval_ema_us * 7 + interval) / 8;
+            bridge->timing.interval_sum += interval;
+            bridge->timing.interval_n++;
+        }
+    }
+    bridge->last_arrival_us = arrival_us;
+
     // Take the next slot, releasing the oldest one in the ring.
-    // v1 is synchronous (every submit is fence-waited before on_frame
-    // returns), so no submission can still be using this slot.
+    // Async: the slot's last submission (3 frames ago) must be done
+    // before its imported image/descriptor set are touched. Wait its
+    // fence — in steady state it signalled long ago, so this is ~0;
+    // the wait is measured into present-wait timing either way.
     const int slot_index = bridge->slot_next;
     bridge->slot_next = (bridge->slot_next + 1) % ZerofgBridge::kSlotCount;
     ZerofgFrameSlot *slot = &bridge->slots[slot_index];
+    if (slot->in_use && bridge->slot_fences[slot_index] != VK_NULL_HANDLE) {
+        uint64_t wait_t0 = now_us();
+        VkResult wr = vkWaitForFences(bridge->device, 1,
+                                      &bridge->slot_fences[slot_index],
+                                      VK_TRUE, 50000000ull);  // 50 ms
+        uint64_t wait_dt = now_us() - wait_t0;
+        bridge->timing.present_wait_sum += wait_dt;
+        if (wait_dt > bridge->timing.present_wait_max) {
+            bridge->timing.present_wait_max = wait_dt;
+        }
+        if (wr != VK_SUCCESS) {
+            ZFG_LOGE("on_frame: slot %d fence wait failed: %s",
+                     slot_index, vk_result_string(wr));
+            AHardwareBuffer_release(hardware_buffer);
+            bridge->failed_open = true;
+            bridge->stats.failures++;
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+    }
     release_slot(bridge, slot);
     slot->hardware_buffer = hardware_buffer;
     slot->sequence = sequence;
@@ -1937,22 +2191,64 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
     if (st != ZerofgBridgeStatus::kOk) goto fail;
 
     // Record convert (+ Interpolate when a pair is ready) into one
-    // command buffer, submit it, and wait for it. The fence wait is
-    // bounded (50 ms): generation is ~2-3 ms at 1080p on Adreno 830,
-    // so a timeout means the GPU is stuck and failing open is right.
+    // command buffer and submit WITHOUT waiting (async). The context
+    // fence is waited only when this context is reused 3 frames
+    // later; slot fences above guarantee image/descriptor lifetime.
+    // Present blits submitted after this on the same queue are
+    // GPU-ordered behind it (see present_image).
     {
         const uint32_t context_index = bridge->context_next;
         VkFence fence = bridge->context_fences[context_index];
-        VkResult fr = vkGetFenceStatus(bridge->device, fence);
+        // Reuse: previous submission on this context must be done
+        // before ZeroFG reuses its internal resources / we free its
+        // command buffer / read its timestamps.
+        uint64_t wait_t0 = now_us();
+        VkResult fr = vkWaitForFences(bridge->device, 1, &fence, VK_TRUE, 50000000ull);
+        uint64_t wait_dt = now_us() - wait_t0;
+        bridge->timing.present_wait_sum += wait_dt;
+        if (wait_dt > bridge->timing.present_wait_max) {
+            bridge->timing.present_wait_max = wait_dt;
+        }
         if (fr != VK_SUCCESS) {
-            // Previous submission on this context is still running.
-            // Never reuse the context (and never present a half-made
-            // generated frame). Present the real frame on time instead.
-            // This should not happen in v1 (every submit is waited on),
-            // so treat a stuck fence as a failure, not a normal skip.
-            ZFG_LOGE("on_frame: context %u fence not signalled", context_index);
+            ZFG_LOGE("on_frame: context %u fence wait failed: %s",
+                     context_index, vk_result_string(fr));
             st = ZerofgBridgeStatus::kVulkanError;
             goto fail;
+        }
+        if (bridge->context_cmds[context_index] != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1,
+                                 &bridge->context_cmds[context_index]);
+            bridge->context_cmds[context_index] = VK_NULL_HANDLE;
+        }
+        // Collect GPU timestamps from that context's last submission.
+        if (bridge->timestamps_ok && bridge->context_timestamps_pending[context_index]) {
+            uint64_t ts[4] = {0, 0, 0, 0};
+            VkResult qr = vkGetQueryPoolResults(
+                bridge->device, bridge->timestamp_pool, context_index * 4, 4,
+                sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (qr == VK_SUCCESS && ts[1] >= ts[0]) {
+                uint64_t convert_us = (uint64_t)((ts[1] - ts[0]) *
+                                      (double)bridge->timestamp_period_ns / 1000.0);
+                bridge->timing.convert_sum += convert_us;
+                bridge->timing.convert_n++;
+                if (convert_us > bridge->timing.convert_max) {
+                    bridge->timing.convert_max = convert_us;
+                }
+                if (ts[2] >= ts[1] && ts[2] != ts[1]) {
+                    uint64_t interp_us = (uint64_t)((ts[2] - ts[1]) *
+                                          (double)bridge->timestamp_period_ns / 1000.0);
+                    bridge->timing.interp_sum += interp_us;
+                    bridge->timing.interp_n++;
+                    if (interp_us > bridge->timing.interp_max) {
+                        bridge->timing.interp_max = interp_us;
+                    }
+                    bridge->stats.last_generate_time_us = convert_us + interp_us;
+                    if (convert_us + interp_us > bridge->stats.max_generate_time_us) {
+                        bridge->stats.max_generate_time_us = convert_us + interp_us;
+                    }
+                }
+            }
+            bridge->context_timestamps_pending[context_index] = false;
         }
         vkResetFences(bridge->device, 1, &fence);
 
@@ -1970,11 +2266,21 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cmd, &begin);
+        const bool use_ts = bridge->timestamps_ok;
+        if (use_ts) {
+            vkCmdResetQueryPool(cmd, bridge->timestamp_pool, context_index * 4, 4);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                bridge->timestamp_pool, context_index * 4 + 0);
+        }
         st = record_convert(bridge, slot, cmd);
         if (st != ZerofgBridgeStatus::kOk) {
             vkEndCommandBuffer(cmd);
             vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
             goto fail;
+        }
+        if (use_ts) {
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                bridge->timestamp_pool, context_index * 4 + 1);
         }
 
         bool have_pair = bridge->have_previous && bridge->previous != nullptr;
@@ -1986,8 +2292,13 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                 goto fail;
             }
         }
+        if (use_ts) {
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                bridge->timestamp_pool, context_index * 4 + 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                bridge->timestamp_pool, context_index * 4 + 3);
+        }
         vkEndCommandBuffer(cmd);
-        uint64_t t0 = now_us();
         VkSubmitInfo submit = {};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
@@ -1998,34 +2309,73 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
             st = ZerofgBridgeStatus::kVulkanError;
             goto fail;
         }
-        sr = vkWaitForFences(bridge->device, 1, &fence, VK_TRUE, 50000000ull);  // 50 ms
-        vkFreeCommandBuffers(bridge->device, bridge->command_pool, 1, &cmd);
-        if (sr == VK_TIMEOUT) {
-            ZFG_LOGE("on_frame: generate submit timed out");
-            st = ZerofgBridgeStatus::kVulkanError;
-            goto fail;
-        }
-        if (sr != VK_SUCCESS) {
-            st = ZerofgBridgeStatus::kVulkanError;
-            goto fail;
-        }
-        uint64_t dt = now_us() - t0;
-        bridge->stats.last_generate_time_us = dt;
-        if (dt > bridge->stats.max_generate_time_us) bridge->stats.max_generate_time_us = dt;
+        bridge->context_cmds[context_index] = cmd;
+        bridge->context_timestamps_pending[context_index] = use_ts;
+        bridge->slot_fences[slot_index] = fence;
         bridge->context_next = (context_index + 1) % 3;
 
-        // Present: S (generated) first, then R (this real frame).
-        // R(prev) was already presented when prev arrived, so the
-        // on-screen order is R, S, R, S with ~1 frame of latency.
+        // Present: S (generated) first, then R (this real frame),
+        // paced to even display intervals. Previously both were
+        // presented back-to-back into a MAILBOX swapchain: at
+        // 120 Hz R usually replaced S before S was ever displayed,
+        // so the generated frame was often invisible and cadence
+        // was uneven — reads as ghosting/judder on camera spins.
+        // Now S presents immediately and R is held until the
+        // midpoint between real frames (last R + one interval),
+        // giving S and R even display time. The hold is at most
+        // half an interval (~16.7 ms at 30 fps input — inherent to
+        // even x2 pacing), skipped entirely if we are already late
+        // or the input rate is high (>= ~40 fps, where presents
+        // already fill the refresh). Async submission above and
+        // the swapchain-recreate skip removed more latency than
+        // this hold adds; timing log shows both numbers.
         if (have_pair) {
             st = present_image(bridge, bridge->generated_image, &bridge->generated_layout,
                                width, height);
             if (st != ZerofgBridgeStatus::kOk) goto fail;
             bridge->stats.generated_frames_presented++;
+
+            uint64_t interval = bridge->interval_ema_us;
+            if (interval >= 25000) {
+                // S was just queued; hold R for half an interval so
+                // S and R each get ~half the real-frame period on
+                // screen. (S cannot be shown earlier: it needs the
+                // current real frame, which just arrived.)
+                uint64_t sleep_us = interval / 2;
+                bridge->timing.pacing_sleep_sum += sleep_us;
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            }
         }
         st = present_image(bridge, slot->rgb_image, &slot->rgb_layout, width, height);
         if (st != ZerofgBridgeStatus::kOk) goto fail;
         bridge->stats.real_frames_presented++;
+        bridge->last_real_present_us = now_us();
+
+        uint64_t arrival_present = bridge->last_real_present_us - arrival_us;
+        bridge->timing.arrival_present_sum += arrival_present;
+        if (arrival_present > bridge->timing.arrival_present_max) {
+            bridge->timing.arrival_present_max = arrival_present;
+        }
+        bridge->timing.frames++;
+        if (bridge->timing.frames >= 300) {
+            auto &t = bridge->timing;
+            auto avg_ms = [](uint64_t sum, uint64_t n) {
+                return n ? (double)sum / (double)n / 1000.0 : 0.0;
+            };
+            ZFG_LOGI("timing (%llu frames): input %.1f fps, convert avg %.2f worst %.2f ms, "
+                     "interpolate avg %.2f worst %.2f ms, present-wait avg %.2f worst %.2f ms, "
+                     "arrival->present avg %.2f worst %.2f ms, pacing hold avg %.2f ms, "
+                     "swapchain skips %llu",
+                     (unsigned long long)t.frames,
+                     t.interval_n ? 1000000.0 / avg_ms(t.interval_sum, t.interval_n) / 1000.0 : 0.0,
+                     avg_ms(t.convert_sum, t.convert_n), t.convert_max / 1000.0,
+                     avg_ms(t.interp_sum, t.interp_n), t.interp_max / 1000.0,
+                     avg_ms(t.present_wait_sum, t.frames), t.present_wait_max / 1000.0,
+                     avg_ms(t.arrival_present_sum, t.frames), t.arrival_present_max / 1000.0,
+                     avg_ms(t.pacing_sleep_sum, t.frames),
+                     (unsigned long long)bridge->swapchain_skips);
+            bridge->timing = ZerofgBridge::TimingWindow{};
+        }
     }
 
     // Shift the pair: previous <- current, current <- new slot.
@@ -2050,11 +2400,7 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
                                                     ANativeWindow *window) {
     if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
     if (!window) return ZerofgBridgeStatus::kUnsupported;
-
-    // The decoder output thread may be presenting right now; wait for
-    // the queue to drain before touching surface/swapchain.
-    if (bridge->device != VK_NULL_HANDLE && bridge->queue != VK_NULL_HANDLE)
-        vkQueueWaitIdle(bridge->queue);
+    std::lock_guard<std::mutex> lock(bridge->mutex);
 
     if (window == bridge->window && bridge->surface != VK_NULL_HANDLE) {
         // Same window again. This is the NORMAL startup path, not an
@@ -2069,8 +2415,11 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
         // swapchain kept the window so even the stock picture never
         // showed (Ashton's 2026-12-20 log). Keep the surface; just
         // recreate the swapchain on it (picks up any size change).
-        ZFG_LOGI("on_surface_changed: same window (%dx%d), recreating swapchain only",
-                 ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+        // No vkQueueWaitIdle here: create_swapchain's skip-unchanged
+        // fast path returns immediately when nothing changed (the
+        // overwhelmingly common case — this fired ~2x/frame in
+        // landscape), and it drains the queue itself only when a
+        // real recreate is needed.
         VkSwapchainKHR old = bridge->swapchain;
         bridge->swapchain = VK_NULL_HANDLE;
         return create_swapchain(bridge, old);
@@ -2082,6 +2431,8 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
     // surface and cannot be reused).
     ZFG_LOGI("on_surface_changed: new window (%dx%d), recreating surface + swapchain",
              ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+    if (bridge->device != VK_NULL_HANDLE && bridge->queue != VK_NULL_HANDLE)
+        vkQueueWaitIdle(bridge->queue);
     bridge->window = window;
     if (bridge->swapchain != VK_NULL_HANDLE) {
         vkDestroySwapchainKHR(bridge->device, bridge->swapchain, nullptr);

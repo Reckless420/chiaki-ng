@@ -26,8 +26,9 @@
 //
 // What it is NOT:
 //   - It does not use ZeroFG's Independent Presenter. It has a simple
-//     pacer (present S, then R, immediately, one vkQueuePresentKHR per
-//     output). The Presenter is the later, better replacement (see
+//     pacer (present S, hold R half a frame interval for even display
+//     time, one vkQueuePresentKHR per output, async submission). The
+//     Presenter is the later, better replacement (see
 //     IMPLEMENTATION-PLAN.md Step 4.6).
 //   - It does not set GPU priority. Add that after the first working
 //     build, if generated frames arrive in clumps under GPU load.
