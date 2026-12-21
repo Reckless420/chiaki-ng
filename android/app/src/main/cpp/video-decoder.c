@@ -20,6 +20,9 @@
 
 #include <string.h>
 #include <unistd.h> // usleep, for polling AImageReader for the next image
+#ifdef CHIAKI_ZEROFG_ENABLED
+#include <pthread.h> // pthread_detach/pthread_self in fail_open
+#endif
 
 #define INPUT_BUFFER_TIMEOUT_MS 10
 
@@ -27,13 +30,20 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user);
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec)
 {
+	// Zero everything first so no field (window, output_thread, ...)
+	// can carry a stale value into fini/set_surface/fail_open.
+	memset(decoder, 0, sizeof(*decoder));
 	decoder->log = log;
 	decoder->codec = NULL;
+	decoder->window = NULL;
 	decoder->timestamp_cur = 0;
 	decoder->target_width = target_width;
 	decoder->target_height = target_height;
 	decoder->target_codec = codec;
 	decoder->shutdown_output = false;
+	decoder->shutting_down = false;
+	decoder->need_idr = false;
+	decoder->decoder_started_once = false;
 	decoder->frame_gen_enabled = false;
 	decoder->frame_gen_failed = false;
 #ifdef CHIAKI_ZEROFG_ENABLED
@@ -93,6 +103,26 @@ static void destroy_image_reader(AndroidChiakiVideoDecoder *decoder)
 		decoder->image_reader = NULL;
 	}
 }
+
+// Record the codec's current output size after an
+// AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED event (the stream can
+// differ from the requested target size). Caller is the output
+// thread; codec must be non-NULL.
+static void record_output_format(AndroidChiakiVideoDecoder *decoder)
+{
+	AMediaFormat *format = AMediaCodec_getOutputFormat(decoder->codec);
+	if(format)
+	{
+		int32_t w = 0, h = 0;
+		if(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &w) &&
+		   AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h) && w > 0 && h > 0)
+		{
+			decoder->output_width = w;
+			decoder->output_height = h;
+		}
+		AMediaFormat_delete(format);
+	}
+}
 #endif
 
 // Start the decoder. Caller MUST hold codec_mutex. `output_window` is
@@ -149,6 +179,7 @@ static ChiakiErrorCode start_decoder_locked(AndroidChiakiVideoDecoder *decoder, 
 		return err;
 	}
 
+	decoder->decoder_started_once = true;
 	return CHIAKI_ERR_SUCCESS;
 }
 
@@ -160,9 +191,26 @@ static ChiakiErrorCode start_decoder_locked(AndroidChiakiVideoDecoder *decoder, 
 // the image reader, and re-creates the codec on the stored window — which spawns a NEW output
 // thread. The caller must then exit (return NULL). Caller must NOT
 // hold codec_mutex. The user sees a brief flicker, not a black screen.
+//
+// Locking: every call site is on the output thread WITHOUT
+// codec_mutex held (the loop-top flag check unlocks first; the
+// bridge/image failure paths hold no lock). This function takes the
+// mutex for the whole teardown+restart, which serializes it against
+// kill_decoder: either fail_open wins (kill then operates on the NEW
+// codec/thread and joins that thread) or kill wins, sets
+// shutting_down first, and the re-check below aborts the restart so
+// the dying decoder is never resurrected. On abort the caller still
+// exits, and kill_decoder joins it — so do NOT detach in that path.
 static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *decoder)
 {
 	chiaki_mutex_lock(&decoder->codec_mutex);
+	if(decoder->shutting_down)
+	{
+		CHIAKI_LOGI(decoder->log, "Frame generation failed during shutdown; not restarting decoder");
+		decoder->frame_gen_failed = false;
+		chiaki_mutex_unlock(&decoder->codec_mutex);
+		return;
+	}
 	CHIAKI_LOGI(decoder->log, "Frame generation failed; falling back to stock decoder");
 	decoder->frame_gen_enabled = false;
 	decoder->frame_gen_failed = false;
@@ -174,7 +222,17 @@ static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *de
 		AMediaCodec_delete(decoder->codec);
 		decoder->codec = NULL;
 	}
+	// This thread is about to be replaced: start_decoder_locked
+	// overwrites decoder->output_thread with the new thread's
+	// handle, after which nobody could join this one. Detach so
+	// its resources are reclaimed when it exits. (Only here, past
+	// the shutting_down check: on the abort path kill_decoder
+	// still needs to join this thread.)
+	pthread_detach(pthread_self());
 	decoder->shutdown_output = false;
+	// The restarted codec has no reference frames; make the next
+	// video_sample return false once so the session requests an IDR.
+	decoder->need_idr = true;
 	decoder->output_format_known = false;
 	decoder->consecutive_image_failures = 0;
 	if(decoder->window)
@@ -229,41 +287,83 @@ void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 }
 
+// Caller must NOT hold codec_mutex and must NOT be the output
+// thread (callers: fini, set_surface surface-removed), so joining
+// the output thread here is always possible. A non-NULL codec
+// implies a live output thread: start_decoder_locked deletes the
+// codec if thread creation fails, and fail_open detaches the old
+// thread before overwriting the handle with the replacement's.
+//
+// Locking: flags are set under the mutex (serializing against a
+// concurrent fail_open on the output thread, which re-checks
+// shutting_down under the same mutex), the mutex is dropped for the
+// join (the output thread needs it for its flag checks;
+// video_sample drops samples while shutting_down is set), then
+// re-taken to delete the codec so video_sample can never see a
+// half-deleted codec.
 static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
 {
 	chiaki_mutex_lock(&decoder->codec_mutex);
+	decoder->shutting_down = true;
 	decoder->shutdown_output = true;
+	decoder->frame_gen_failed = false;
+	if(!decoder->codec)
+	{
+		chiaki_mutex_unlock(&decoder->codec_mutex);
+		return;
+	}
 	ssize_t codec_buf_index = AMediaCodec_dequeueInputBuffer(decoder->codec, 1000);
 	if(codec_buf_index >= 0)
 	{
 		CHIAKI_LOGI(decoder->log, "Video Decoder sending EOS buffer");
 		AMediaCodec_queueInputBuffer(decoder->codec, (size_t)codec_buf_index, 0, 0, decoder->timestamp_cur++, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-		AMediaCodec_stop(decoder->codec);
-		chiaki_mutex_unlock(&decoder->codec_mutex);
-		chiaki_thread_join(&decoder->output_thread, NULL);
 	}
 	else
-	{
 		CHIAKI_LOGE(decoder->log, "Failed to get input buffer for shutting down Video Decoder!");
-		AMediaCodec_stop(decoder->codec);
-		chiaki_mutex_unlock(&decoder->codec_mutex);
-	}
+	AMediaCodec_stop(decoder->codec);
+	chiaki_mutex_unlock(&decoder->codec_mutex);
+	// Always join before deleting the codec/reader, whether or not
+	// the EOS buffer could be queued: the output thread's 100 ms
+	// dequeue timeout guarantees it notices shutdown_output (or the
+	// stop/EOS) promptly. Never reset the shutdown flags before
+	// this join — they stay set until a fresh decoder is started
+	// in set_surface, which also marks that start as a recreate.
+	chiaki_thread_join(&decoder->output_thread, NULL);
+	chiaki_mutex_lock(&decoder->codec_mutex);
 	AMediaCodec_delete(decoder->codec);
 	decoder->codec = NULL;
 #ifdef CHIAKI_ZEROFG_ENABLED
 	destroy_image_reader(decoder);
 #endif
-	decoder->shutdown_output = false;
+	chiaki_mutex_unlock(&decoder->codec_mutex);
 }
 
 void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder)
 {
-	if(decoder->codec)
+	// Read codec / set shutting_down under the mutex: a fail_open
+	// on the output thread must either finish its restart first
+	// (kill then tears down the new codec) or see shutting_down
+	// and abort. kill_decoder re-checks codec under the mutex.
+	chiaki_mutex_lock(&decoder->codec_mutex);
+	decoder->shutting_down = true;
+	bool has_codec = decoder->codec != NULL;
+	chiaki_mutex_unlock(&decoder->codec_mutex);
+	if(has_codec)
 		kill_decoder(decoder);
+	// No output thread can be running now (joined by kill_decoder,
+	// or never started), so bridge/reader/window teardown is safe.
+	// Bridge first: it was created with the window.
 	destroy_bridge(decoder);
 #ifdef CHIAKI_ZEROFG_ENABLED
 	destroy_image_reader(decoder);
 #endif
+	chiaki_mutex_lock(&decoder->codec_mutex);
+	if(decoder->window)
+	{
+		ANativeWindow_release(decoder->window);
+		decoder->window = NULL;
+	}
+	chiaki_mutex_unlock(&decoder->codec_mutex);
 	chiaki_mutex_fini(&decoder->codec_mutex);
 }
 
@@ -276,12 +376,31 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	// version below never calls kill_decoder() while holding the lock.
 	if(!surface)
 	{
-		if(decoder->codec)
+		// Read codec / set shutting_down under the mutex, then
+		// kill without holding it (kill_decoder locks it itself
+		// and joins the output thread; a concurrent fail_open
+		// either finished first or aborts on shutting_down).
+		chiaki_mutex_lock(&decoder->codec_mutex);
+		decoder->shutting_down = true;
+		bool has_codec = decoder->codec != NULL;
+		chiaki_mutex_unlock(&decoder->codec_mutex);
+		if(has_codec)
 		{
 			kill_decoder(decoder);
-			destroy_bridge(decoder);
 			CHIAKI_LOGI(decoder->log, "Decoder shut down after surface was removed");
 		}
+		// Release bridge/window even if the codec never started
+		// (e.g. bridge created, codec start failed): otherwise
+		// they leak and a later set_surface overwrites them.
+		// Bridge first: it was created with the window.
+		destroy_bridge(decoder);
+		chiaki_mutex_lock(&decoder->codec_mutex);
+		if(decoder->window)
+		{
+			ANativeWindow_release(decoder->window);
+			decoder->window = NULL;
+		}
+		chiaki_mutex_unlock(&decoder->codec_mutex);
 		return;
 	}
 
@@ -290,8 +409,27 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	if(decoder->codec)
 	{
 #if __ANDROID_API__ >= 23
+		if(decoder->shutting_down)
+		{
+			// kill_decoder is tearing this codec down (it drops
+			// the mutex while joining); swapping its surface now
+			// would race the delete. The surface-added callback
+			// that follows a removal normally arrives after the
+			// kill finished and takes the create path below.
+			CHIAKI_LOGI(decoder->log, "Video decoder shutting down, ignoring surface swap");
+			chiaki_mutex_unlock(&decoder->codec_mutex);
+			return;
+		}
 		CHIAKI_LOGI(decoder->log, "Video decoder already initialized, swapping surface");
-		ANativeWindow *new_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+		ANativeWindow *new_window = ANativeWindow_fromSurface(env, surface);
+		if(!new_window)
+		{
+			// Keep the old window/codec rather than swapping in
+			// NULL (which would black-screen or crash the codec).
+			CHIAKI_LOGE(decoder->log, "ANativeWindow_fromSurface() failed, keeping old surface");
+			chiaki_mutex_unlock(&decoder->codec_mutex);
+			return;
+		}
 #ifdef CHIAKI_ZEROFG_ENABLED
 		if(decoder->frame_gen_enabled && decoder->bridge)
 		{
@@ -299,7 +437,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 			// swapchain, not to MediaCodec. Never call
 			// AMediaCodec_setOutputSurface here.
 			ZerofgBridgeStatus st = zerofg_bridge_on_surface_changed(decoder->bridge, new_window);
-			ANativeWindow_release(decoder->window);
+			if(decoder->window)
+				ANativeWindow_release(decoder->window);
 			decoder->window = new_window;
 			if(st != kOk)
 			{
@@ -318,7 +457,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		media_status_t sr = AMediaCodec_setOutputSurface(decoder->codec, new_window);
 		if(sr != AMEDIA_OK)
 			CHIAKI_LOGE(decoder->log, "AMediaCodec_setOutputSurface() failed: %d", (int)sr);
-		ANativeWindow_release(decoder->window);
+		if(decoder->window)
+			ANativeWindow_release(decoder->window);
 		decoder->window = new_window;
 #else
 		CHIAKI_LOGE(decoder->log, "Video Decoder already initialized");
@@ -327,11 +467,31 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		return;
 	}
 
-	decoder->window = ANativeWindow_fromSurface(env, surface);
+	ANativeWindow *new_window = ANativeWindow_fromSurface(env, surface);
+	if(!new_window)
+	{
+		CHIAKI_LOGE(decoder->log, "ANativeWindow_fromSurface() failed, decoder not started");
+		chiaki_mutex_unlock(&decoder->codec_mutex);
+		return;
+	}
+	if(decoder->window)
+		ANativeWindow_release(decoder->window);
+	decoder->window = new_window;
+	// Fresh start (first, or recreate after surface removal):
+	// clear the shutdown flags kill_decoder left set. A recreate
+	// gets a codec with no reference frames, so request an IDR
+	// via the next video_sample returning false once.
+	decoder->shutting_down = false;
+	decoder->shutdown_output = false;
+	if(decoder->decoder_started_once)
+		decoder->need_idr = true;
 
 #ifdef CHIAKI_ZEROFG_ENABLED
 	if(decoder->frame_gen_enabled)
 	{
+		// A stale bridge (previous start failed part-way) must
+		// not leak or be handed frames meant for the new one.
+		destroy_bridge(decoder);
 		// Create the bridge BEFORE starting the codec: the output
 		// thread hands frames to it, so it must exist before the
 		// first frame can arrive. On failure, fall through to the
@@ -372,6 +532,7 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		// plain reader; the bridge now samples that via external-
 		// format YCbCr conversion either way.) If the usage variant
 		// is rejected, fall back to the plain reader.
+		destroy_image_reader(decoder); // stale reader from a failed start
 		media_status_t rr = AImageReader_newWithUsage((int32_t)decoder->target_width,
 			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888,
 			AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
@@ -448,7 +609,17 @@ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, in
 
 	if(!decoder->codec)
 	{
+		// Keep need_idr pending: it must be consumed by a sample
+		// that reaches a live codec, not lost here.
 		CHIAKI_LOGE(decoder->log, "Received video data, but decoder is not initialized!");
+		goto beach;
+	}
+	if(decoder->shutting_down)
+	{
+		// Codec is being torn down; drop the sample instead of
+		// queueing into a stopped codec. Return true so the
+		// session does not spam corrupt-frame reports (and keep
+		// need_idr for the recreated codec).
 		goto beach;
 	}
 
@@ -481,6 +652,20 @@ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, in
 
 	}
 
+	if(decoder->need_idr)
+	{
+		// Fresh codec (fail-open / surface recreate) has no
+		// reference frames. The sample above was still queued
+		// (it may be the SPS/PPS header, whose caller ignores
+		// the return value), but report failure once: per
+		// ChiakiVideoSampleCallback (chiaki/session.h) a false
+		// return makes the session report a corrupt frame to
+		// get a new keyframe/IDR.
+		decoder->need_idr = false;
+		CHIAKI_LOGI(decoder->log, "Decoder restarted; requesting IDR via corrupt-frame report");
+		r = false;
+	}
+
 beach:
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 	return r;
@@ -498,9 +683,14 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 		// restart the decoder without deadlocking.
 		chiaki_mutex_lock(&decoder->codec_mutex);
 		bool fail_open_requested = decoder->frame_gen_failed;
+		bool shutting_down = decoder->shutting_down;
 		chiaki_mutex_unlock(&decoder->codec_mutex);
+		if(shutting_down)
+			break;
 		if(fail_open_requested)
 		{
+			// fail_open re-checks shutting_down under the mutex,
+			// so a kill racing this check still wins.
 			android_chiaki_video_decoder_fail_open(decoder);
 			break;
 		}
@@ -531,14 +721,49 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 				// at the stream rate), so nothing is dropped.
 				// Decoded reference frames live inside the codec, so
 				// releasing an output buffer unrendered is safe.
-				while(info.size != 0 && !eos)
+				// Cap drops per iteration so a deep backlog is
+				// caught up over a few presents instead of one
+				// long drain; info-code events are capped too so
+				// this loop always terminates.
+				int dropped_this_round = 0;
+				int info_events = 0;
+				bool eos_pending = false;
+				while(info.size != 0 && !eos && dropped_this_round < 4 && info_events < 4)
 				{
 					AMediaCodecBufferInfo next_info;
 					ssize_t next = AMediaCodec_dequeueOutputBuffer(decoder->codec, &next_info, 0);
+					if(next == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
+					{
+						// Not a frame: record the new size and
+						// keep looking — dropping the current
+						// frame for an info code would lose it.
+						record_output_format(decoder);
+						info_events++;
+						continue;
+					}
+					if(next == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
+					{
+						info_events++; // deprecated; nothing to record
+						continue;
+					}
 					if(next < 0)
+						break; // TRY_AGAIN_LATER: current frame is the newest
+					bool next_eos = (next_info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+					if(next_info.size == 0 || next_eos)
+					{
+						// Only drop the current frame for a real
+						// newer frame. An empty/EOS buffer is not
+						// one: release it (it holds nothing to
+						// present), remember EOS so the thread
+						// still exits after presenting current.
+						AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)next, false);
+						if(next_eos)
+							eos_pending = true;
 						break;
+					}
 					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
 					decoder->dropped_stale_frames++;
+					dropped_this_round++;
 					if(decoder->dropped_stale_frames == 1 || decoder->dropped_stale_frames % 300 == 0)
 						CHIAKI_LOGI(decoder->log, "Frame generation dropped stale decoded frame(s) to catch up to live (total %llu)",
 							(unsigned long long)decoder->dropped_stale_frames);
@@ -546,6 +771,9 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 					info = next_info;
 					eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
 				}
+				// Note: eos_pending must not suppress presenting
+				// the current frame below; it only ends the
+				// thread afterwards.
 				if(info.size != 0 && !eos)
 				{
 					if(!decoder->image_reader)
@@ -642,7 +870,7 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 				{
 					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
 				}
-				if(eos)
+				if(eos || eos_pending)
 				{
 					CHIAKI_LOGI(decoder->log, "AMediaCodec reported EOS");
 					break;
@@ -665,24 +893,18 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 			// the real output size (the stream can differ from the
 			// requested target size).
 #ifdef CHIAKI_ZEROFG_ENABLED
-			AMediaFormat *format = AMediaCodec_getOutputFormat(decoder->codec);
-			if(format)
-			{
-				int32_t w = 0, h = 0;
-				if(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &w) &&
-				   AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h) && w > 0 && h > 0)
-				{
-					decoder->output_width = w;
-					decoder->output_height = h;
-				}
-				AMediaFormat_delete(format);
-			}
+			record_output_format(decoder);
 #endif
+		}
+		else if(status == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
+		{
+			// Deprecated info code; no buffers to re-acquire in
+			// the NDK API. Just loop.
 		}
 		else
 		{
 			chiaki_mutex_lock(&decoder->codec_mutex);
-			bool shutdown = decoder->shutdown_output;
+			bool shutdown = decoder->shutdown_output || decoder->shutting_down;
 			chiaki_mutex_unlock(&decoder->codec_mutex);
 			if(shutdown)
 			{

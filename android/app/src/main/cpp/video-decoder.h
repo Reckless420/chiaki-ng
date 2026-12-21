@@ -26,7 +26,20 @@ typedef struct android_chiaki_video_decoder_t
 	ANativeWindow *window;
 	uint64_t timestamp_cur;
 	ChiakiThread output_thread;
-	bool shutdown_output;
+	bool shutdown_output; // output thread should exit; set by kill_decoder, cleared only when a new decoder starts
+	// Set under codec_mutex by kill_decoder / surface-removed / fini
+	// before the output thread is joined; fail_open re-checks it under
+	// the mutex and aborts its restart if set, so a shutdown can never
+	// race a fail-open restart into resurrecting a dead decoder.
+	// Cleared only in set_surface when a fresh decoder is started.
+	bool shutting_down;
+	// A fresh codec has no reference frames: the next video_sample
+	// that reaches a live codec returns false once, which makes the
+	// session report a corrupt frame and request a new keyframe/IDR
+	// (see ChiakiVideoSampleCallback in chiaki/session.h). Set on
+	// fail-open restart and on surface-recreate restart.
+	bool need_idr;
+	bool decoder_started_once; // distinguishes first start from a recreate restart
 	int32_t target_width;
 	int32_t target_height;
 	ChiakiCodec target_codec;

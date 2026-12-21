@@ -149,14 +149,19 @@ void zerofg_bridge_destroy(ZerofgBridge *bridge);
 // Changing the toggle mid-stream takes effect on the next frame; the
 // Settings UI tells Ashton it takes effect on the next connect.
 ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled);
+// Thread-safe (locks the bridge mutex); NULL bridge reads as disabled.
 bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge);
 
 // ---------------------------------------------------------------------------
 // Frame path — called from the decoder output thread (one thread only)
 // ---------------------------------------------------------------------------
 
-// A decoded frame arrived. `hardware_buffer` ownership transfers to the
-// bridge (it releases it). `sequence` must be strictly increasing.
+// A decoded frame arrived. `hardware_buffer` must be non-NULL (NULL
+// returns kUnsupported, nothing is released); ownership transfers to
+// the bridge on entry in all other cases — it releases the buffer
+// even when dropping the frame or failing open, so the caller must
+// not release or reuse it after this call. `sequence` must be
+// strictly increasing.
 // `width`/`height`/`ahb_format` are the decoded frame's real size and
 // AHARDWAREBUFFER_FORMAT_* (from AHardwareBuffer_describe, read by the
 // decoder on the first frame). Supported buffers: NV12 / P010 plane
@@ -196,6 +201,7 @@ typedef struct ZerofgBridgeStats {
     bool last_frame_was_scene_cut;      // ZeroFG detected a cut, showed the real frame whole
 } ZerofgBridgeStats;
 
+// Thread-safe snapshot (locks the bridge mutex); NULL bridge = zeroes.
 ZerofgBridgeStats zerofg_bridge_stats(const ZerofgBridge *bridge);
 const char *zerofg_bridge_status_string(ZerofgBridgeStatus status);
 

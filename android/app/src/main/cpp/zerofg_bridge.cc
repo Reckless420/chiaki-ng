@@ -95,6 +95,35 @@ static void zfg_log(int level, const char *fmt, ...) {
 #define AHARDWAREBUFFER_FORMAT_YCbCr_P010 0x36
 #endif
 
+// VK_KHR_present_id + VK_KHR_present_wait ABI, defined locally with
+// Zfg-prefixed names so this compiles regardless of the NDK header
+// vintage (the extensions are only USED if the driver enumerates
+// them AND reports the features; see create_vulkan_device). Layouts
+// and sType values are the ratified Khronos ones:
+//   VkPresentIdKHR sType 1000294000,
+//   VkPhysicalDevicePresentIdFeaturesKHR sType 1000294001,
+//   VkPhysicalDevicePresentWaitFeaturesKHR sType 1000248000.
+struct ZfgPresentIdKHR {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t swapchainCount;
+    const uint64_t *pPresentIds;
+};
+struct ZfgPhysicalDevicePresentIdFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 presentId;
+};
+struct ZfgPhysicalDevicePresentWaitFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 presentWait;
+};
+typedef VkResult (*ZfgPFN_vkWaitForPresentKHR)(VkDevice device,
+                                               VkSwapchainKHR swapchain,
+                                               uint64_t presentId,
+                                               uint64_t timeout);
+
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
@@ -147,6 +176,31 @@ struct ZerofgBridge {
     uint64_t present_out_of_date = 0;
     uint64_t acquire_suboptimal = 0;
     bool suboptimal_logged = false;
+    // Vsync alignment (2026-12-21): MAILBOX lets SurfaceFlinger
+    // replace a queued frame before it is ever latched, so even
+    // present-to-present cadence (S 17.2 / R 16.2 ms in Ashton's
+    // log) can still display unevenly / not look like 60 fps.
+    // FIFO queues every present and latches them in order at
+    // vsync, so S and R each get displayed. prefer_mailbox is the
+    // latency safety valve: sustained slow acquires mean the FIFO
+    // queue is building (producer faster than panel), so we fall
+    // back to the previous MAILBOX behaviour instead of adding
+    // queue latency. present_wait (when the driver offers it)
+    // tells us when S was actually displayed so R can be anchored
+    // to the real vsync grid; any failure disables it at runtime
+    // and pacing falls back to the sleep anchor. Never fatal.
+    bool prefer_mailbox = false;
+    uint64_t fifo_slow_acquires = 0;  // consecutive slow acquires
+    // Presents since the valve latched to MAILBOX. The valve is
+    // reversible: after kMailboxCooldownPresents the next present
+    // retries FIFO (conditions may have changed), and a genuine
+    // new-window surface change clears it immediately. Without
+    // this, one slow patch latched MAILBOX for the whole session.
+    uint64_t mailbox_presents = 0;
+    static constexpr uint64_t kMailboxCooldownPresents = 1800;
+    bool present_wait_enabled = false;
+    ZfgPFN_vkWaitForPresentKHR vkWaitForPresentKHR_ = nullptr;
+    uint64_t next_present_id = 0;  // monotonic; ids start at 1
 
     // Serialises on_frame (decoder thread) against on_surface_changed
     // (UI thread) and destroy. Previously a surface change could
@@ -154,7 +208,7 @@ struct ZerofgBridge {
     // thread was mid-present; with the skip-unchanged fast path the
     // common surfaceChanged call now just takes this lock, compares
     // caps, and returns.
-    std::mutex mutex;
+    mutable std::mutex mutex;  // mutable: is_enabled/stats lock it too
 
     // YUV -> RGB conversion (yuv2rgb.comp).
     VkShaderModule convert_shader = VK_NULL_HANDLE;
@@ -261,6 +315,11 @@ struct ZerofgBridge {
         // ms at 30 fps in) reads as judder/ghosting on spins.
         uint64_t s_dur_sum = 0, s_dur_n = 0, s_dur_max_dev = 0;
         uint64_t r_dur_sum = 0, r_dur_n = 0, r_dur_max_dev = 0;
+        // Acquire blocking alone (FIFO queue depth signal) and
+        // present-wait feedback: time from S present until the
+        // driver reports it displayed, plus timeouts.
+        uint64_t acquire_sum = 0, acquire_max = 0, acquire_n = 0;
+        uint64_t pw_display_sum = 0, pw_display_n = 0, pw_timeouts = 0;
     };
     TimingWindow timing;
     uint64_t last_arrival_us = 0;
@@ -564,6 +623,11 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
     };
+    // Optional vsync-feedback extensions, checked on the chosen
+    // device below. Names are string literals so this does not
+    // depend on header vintage.
+    bool ext_present_id = false, ext_present_wait = false;
+    bool ext_display_timing = false, ext_present_timing = false;
     for (VkPhysicalDevice pd : pds) {
         VkPhysicalDeviceProperties props = {};
         vkGetPhysicalDeviceProperties(pd, &props);
@@ -605,6 +669,23 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
         return ZerofgBridgeStatus::kUnsupported;
     }
 
+    {
+        uint32_t ext_count = 0;
+        vkEnumerateDeviceExtensionProperties(b->physical_device, nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_count);
+        vkEnumerateDeviceExtensionProperties(b->physical_device, nullptr, &ext_count, exts.data());
+        for (const auto &e : exts) {
+            if (strcmp(e.extensionName, "VK_KHR_present_id") == 0) ext_present_id = true;
+            if (strcmp(e.extensionName, "VK_KHR_present_wait") == 0) ext_present_wait = true;
+            if (strcmp(e.extensionName, "VK_GOOGLE_display_timing") == 0) ext_display_timing = true;
+            if (strcmp(e.extensionName, "VK_EXT_present_timing") == 0) ext_present_timing = true;
+        }
+        ZFG_LOGI("vsync feedback extensions: present_id %s present_wait %s "
+                 "display_timing %s present_timing %s",
+                 ext_present_id ? "yes" : "no", ext_present_wait ? "yes" : "no",
+                 ext_display_timing ? "yes" : "no", ext_present_timing ? "yes" : "no");
+    }
+
     // Check the YCbCr formats we need are samplable on this device.
     // (NV12 is the common case; P010 is checked too so a 10-bit stream
     // fails open at startup instead of mid-stream.)
@@ -637,6 +718,18 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_features = {};
     ycbcr_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
     features13.pNext = &ycbcr_features;
+    // Present-id/wait feature structs (local ABI types above).
+    // Chained only when both extensions are enumerated; enabled
+    // only when the driver reports both features supported.
+    ZfgPhysicalDevicePresentIdFeaturesKHR present_id_features = {};
+    present_id_features.sType = (VkStructureType)1000294001;
+    ZfgPhysicalDevicePresentWaitFeaturesKHR present_wait_features = {};
+    present_wait_features.sType = (VkStructureType)1000248000;
+    const bool want_present_wait = ext_present_id && ext_present_wait;
+    if (want_present_wait) {
+        ycbcr_features.pNext = &present_id_features;
+        present_id_features.pNext = &present_wait_features;
+    }
     VkPhysicalDeviceFeatures2 features2 = {};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &features13;
@@ -649,6 +742,14 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     VkPhysicalDeviceSamplerYcbcrConversionFeatures supported_ycbcr = {};
     supported_ycbcr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
     supported13.pNext = &supported_ycbcr;
+    ZfgPhysicalDevicePresentIdFeaturesKHR supported_present_id = {};
+    supported_present_id.sType = (VkStructureType)1000294001;
+    ZfgPhysicalDevicePresentWaitFeaturesKHR supported_present_wait = {};
+    supported_present_wait.sType = (VkStructureType)1000248000;
+    if (want_present_wait) {
+        supported_ycbcr.pNext = &supported_present_id;
+        supported_present_id.pNext = &supported_present_wait;
+    }
     VkPhysicalDeviceFeatures2 supported2 = {};
     supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     supported2.pNext = &supported13;
@@ -670,6 +771,18 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
         return ZerofgBridgeStatus::kUnsupported;
     }
     b->ycbcr_conversion_supported = supported_ycbcr.samplerYcbcrConversion == VK_TRUE;
+    const bool present_wait_supported = want_present_wait &&
+        supported_present_id.presentId == VK_TRUE &&
+        supported_present_wait.presentWait == VK_TRUE;
+    if (present_wait_supported) {
+        present_id_features.presentId = VK_TRUE;
+        present_wait_features.presentWait = VK_TRUE;
+    } else if (want_present_wait) {
+        // Extensions enumerated but features not supported: unchain
+        // so device creation never asks for an unsupported feature.
+        ycbcr_features.pNext = nullptr;
+    }
+    ZFG_LOGI("present_wait: %s", present_wait_supported ? "enabled" : "unavailable, FIFO+sleep pacing");
     ycbcr_features.samplerYcbcrConversion =
         b->ycbcr_conversion_supported ? VK_TRUE : VK_FALSE;
     ZFG_LOGI("samplerYcbcrConversion supported: %s",
@@ -681,17 +794,39 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     qci.queueFamilyIndex = b->queue_family_index;
     qci.queueCount = 1;
     qci.pQueuePriorities = &queue_priority;
+    std::vector<const char *> enabled_exts(device_exts, device_exts + 2);
+    if (present_wait_supported) {
+        enabled_exts.push_back("VK_KHR_present_id");
+        enabled_exts.push_back("VK_KHR_present_wait");
+    }
     VkDeviceCreateInfo dci = {};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &features2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 2;
-    dci.ppEnabledExtensionNames = device_exts;
+    dci.enabledExtensionCount = (uint32_t)enabled_exts.size();
+    dci.ppEnabledExtensionNames = enabled_exts.data();
     r = vkCreateDevice(b->physical_device, &dci, nullptr, &b->device);
+    if (r != VK_SUCCESS && present_wait_supported) {
+        // Optional extensions must never cost us the bridge: retry
+        // once without them (unchain features, base extensions).
+        ZFG_LOGE("vkCreateDevice with present_wait failed: %s; retrying without",
+                 vk_result_string(r));
+        ycbcr_features.pNext = nullptr;
+        dci.enabledExtensionCount = 2;
+        r = vkCreateDevice(b->physical_device, &dci, nullptr, &b->device);
+        if (r == VK_SUCCESS) b->present_wait_enabled = false;
+    }
     if (r != VK_SUCCESS) {
         ZFG_LOGE("vkCreateDevice failed: %s", vk_result_string(r));
         return ZerofgBridgeStatus::kVulkanError;
+    }
+    if (present_wait_supported && dci.enabledExtensionCount > 2) {
+        b->vkWaitForPresentKHR_ = reinterpret_cast<ZfgPFN_vkWaitForPresentKHR>(
+            vkGetDeviceProcAddr(b->device, "vkWaitForPresentKHR"));
+        b->present_wait_enabled = b->vkWaitForPresentKHR_ != nullptr;
+        if (!b->present_wait_enabled)
+            ZFG_LOGE("vkWaitForPresentKHR missing despite extension; FIFO+sleep pacing");
     }
     vkGetDeviceQueue(b->device, b->queue_family_index, 0, &b->queue);
 
@@ -862,6 +997,19 @@ static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
 // ---------------------------------------------------------------------------
 
 static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_swapchain) {
+    // Guard: after a failed surface change surface/swapchain are
+    // null; querying caps on a null surface (or creating on a null
+    // device/window) is invalid. Fail instead — callers fail open.
+    if (!b || b->surface == VK_NULL_HANDLE || b->device == VK_NULL_HANDLE ||
+        b->physical_device == VK_NULL_HANDLE || !b->window ||
+        !b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ ||
+        !b->vkGetPhysicalDeviceSurfaceFormatsKHR_ ||
+        !b->vkGetPhysicalDeviceSurfacePresentModesKHR_) {
+        ZFG_LOGE("create_swapchain: null surface/device/window; failing open");
+        if (b && b->device != VK_NULL_HANDLE && old_swapchain != VK_NULL_HANDLE)
+            vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
+        return ZerofgBridgeStatus::kVulkanError;
+    }
     VkSurfaceCapabilitiesKHR caps = {};
     VkResult r = b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(b->physical_device, b->surface, &caps);
     if (r != VK_SUCCESS) {
@@ -898,11 +1046,18 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     b->vkGetPhysicalDeviceSurfacePresentModesKHR_(b->physical_device, b->surface, &mode_count, nullptr);
     std::vector<VkPresentModeKHR> modes(mode_count);
     b->vkGetPhysicalDeviceSurfacePresentModesKHR_(b->physical_device, b->surface, &mode_count, modes.data());
+    // FIFO first (vsync alignment, see bridge fields): every
+    // present is queued and latched in order, so the generated
+    // frame cannot be replaced before display the way MAILBOX
+    // allows. MAILBOX only via the latency safety valve
+    // (prefer_mailbox, set when FIFO acquires block sustainedly).
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;  // always available
-    for (VkPresentModeKHR m : modes) {
-        if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
-            present_mode = m;
-            break;
+    if (b->prefer_mailbox) {
+        for (VkPresentModeKHR m : modes) {
+            if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+                present_mode = m;
+                break;
+            }
         }
     }
 
@@ -918,8 +1073,13 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
                                              caps.maxImageExtent.height);
     }
 
-    uint32_t image_count = caps.minImageCount + 1;
+    // FIFO: request the minimum image count to cap queue depth
+    // (and thus worst-case queue latency). MAILBOX fallback keeps
+    // the old min+1. Drivers may still hand back more images.
+    uint32_t image_count = present_mode == VK_PRESENT_MODE_FIFO_KHR
+        ? caps.minImageCount : caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && image_count > caps.maxImageCount) image_count = caps.maxImageCount;
+    if (image_count == 0) image_count = 1;
 
     // Orientation: render in window orientation and let the compositor
     // rotate for display (preTransform = IDENTITY). The previous code
@@ -1021,8 +1181,11 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     vkGetSwapchainImagesKHR(b->device, b->swapchain, &count, b->swapchain_images.data());
     b->swapchain_stale = false;
     b->swapchain_creates++;
-    ZFG_LOGI("swapchain created: %ux%u format %d mode %d images %u", extent.width, extent.height,
-             (int)chosen.format, (int)present_mode, count);
+    ZFG_LOGI("swapchain created: %ux%u format %d mode %d (%s) images %u (caps min %u max %u)",
+             extent.width, extent.height, (int)chosen.format, (int)present_mode,
+             present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO vsync-aligned" :
+             present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX fallback" : "other",
+             count, caps.minImageCount, caps.maxImageCount);
     return ZerofgBridgeStatus::kOk;
 }
 
@@ -1423,6 +1586,18 @@ static ZerofgBridgeStatus ensure_size(ZerofgBridge *b, uint32_t width, uint32_t 
     if (b->interpolator_ready && b->width == width && b->height == height) {
         return ZerofgBridgeStatus::kOk;
     }
+    // Size change: the stored pair is at the old size and must not
+    // be interpolated against a new-size frame. Invalidate it so
+    // this frame presents real-only; pairing resumes from here.
+    if (b->interpolator_ready && b->have_previous) {
+        ZFG_LOGI("ensure_size: size change %ux%u -> %ux%u; dropping stale pair",
+                 b->width, b->height, width, height);
+    }
+    if (b->interpolator_ready) {
+        b->have_previous = false;
+        b->previous = nullptr;
+        b->current = nullptr;
+    }
     // Size change reallocates the generated image + interpolator
     // resources; with async submission, drain first so nothing in
     // flight still references the old ones. First frame / rare.
@@ -1758,6 +1933,19 @@ static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
     // Generated image must be in GENERAL for ZeroFG's declared layout.
     image_barrier(cmd, b->generated_image, b->generated_layout, VK_IMAGE_LAYOUT_GENERAL);
     b->generated_layout = VK_IMAGE_LAYOUT_GENERAL;
+    // Prev was presented as R last frame, so present_image left it
+    // in TRANSFER_SRC_OPTIMAL (tracked in prev->rgb_layout), but
+    // Interpolate is told SHADER_READ_ONLY_OPTIMAL below. Barrier
+    // it back first or the declared layout is a lie (validation
+    // error / undefined sampling on some drivers). Cur was just
+    // converted into SHADER_READ_ONLY, so its barrier is a no-op
+    // today and stays correct if that ever changes.
+    image_barrier(cmd, prev->rgb_image, prev->rgb_layout,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    prev->rgb_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    image_barrier(cmd, cur->rgb_image, cur->rgb_layout,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    cur->rgb_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     zerofg::Image previous = {};
     previous.image = prev->rgb_image;
@@ -1820,8 +2008,15 @@ static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
 // add the Presenter only if it stutters or judders.
 // ---------------------------------------------------------------------------
 
+// Returns kOk with *dropped_out=true when the acquire timed out and
+// this one present was dropped (not a failure: do not fail open,
+// but do not count it as presented either).
 static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
-                                        VkImageLayout *src_layout, uint32_t width, uint32_t height) {
+                                        VkImageLayout *src_layout, uint32_t width, uint32_t height,
+                                        uint64_t *present_id_out = nullptr,
+                                        bool *dropped_out = nullptr) {
+    if (present_id_out) *present_id_out = 0;
+    if (dropped_out) *dropped_out = false;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (b->swapchain_stale || b->swapchain == VK_NULL_HANDLE) {
             VkSwapchainKHR old = b->swapchain;
@@ -1862,12 +2057,42 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         uint64_t acquire_dt = now_us() - acquire_t0;
         b->timing.present_wait_sum += acquire_dt;
         if (acquire_dt > b->timing.present_wait_max) b->timing.present_wait_max = acquire_dt;
+        b->timing.acquire_sum += acquire_dt;
+        b->timing.acquire_n++;
+        if (acquire_dt > b->timing.acquire_max) b->timing.acquire_max = acquire_dt;
+        // FIFO latency safety valve: sustained slow acquires mean
+        // presents are queueing faster than the panel drains them
+        // (producer > panel rate), so queue latency is building.
+        // Fall back to MAILBOX (previous behaviour) rather than
+        // trade ghosting for lag. ~90 presents = ~1.5 s at 60/s.
+        if (b->swapchain_present_mode == VK_PRESENT_MODE_FIFO_KHR && !b->prefer_mailbox) {
+            if (acquire_dt > 12000) {
+                if (++b->fifo_slow_acquires >= 90) {
+                    b->prefer_mailbox = true;
+                    b->mailbox_presents = 0;
+                    b->swapchain_stale = true;
+                    ZFG_LOGI("FIFO acquires blocking sustainedly (last %.2f ms); "
+                             "falling back to MAILBOX to cap latency",
+                             acquire_dt / 1000.0);
+                }
+            } else {
+                b->fifo_slow_acquires = 0;
+            }
+        }
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             b->present_out_of_date++;
             b->swapchain_stale = true;
             continue;
         }
         if (r == VK_SUBOPTIMAL_KHR) b->acquire_suboptimal++;
+        if (r == VK_TIMEOUT) {
+            // FIFO queue full for a whole second (compositor
+            // stalled): drop this one present instead of failing
+            // open. Semaphore was not signalled, slot stays clean.
+            ZFG_LOGE("vkAcquireNextImageKHR timed out; dropping present");
+            if (dropped_out) *dropped_out = true;
+            return ZerofgBridgeStatus::kOk;
+        }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             ZFG_LOGE("vkAcquireNextImageKHR failed: %s", vk_result_string(r));
             return ZerofgBridgeStatus::kVulkanError;
@@ -1972,7 +2197,22 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         present.swapchainCount = 1;
         present.pSwapchains = &b->swapchain;
         present.pImageIndices = &image_index;
+        // Present id for vkWaitForPresentKHR feedback (only when
+        // the extension+feature are enabled). Ids increase
+        // monotonically for the life of the bridge, which also
+        // satisfies a recreated swapchain.
+        uint64_t present_id = 0;
+        ZfgPresentIdKHR present_id_info = {};
+        if (b->present_wait_enabled) {
+            present_id = ++b->next_present_id;
+            present_id_info.sType = (VkStructureType)1000294000;
+            present_id_info.swapchainCount = 1;
+            present_id_info.pPresentIds = &present_id;
+            present.pNext = &present_id_info;
+        }
         r = vkQueuePresentKHR(b->queue, &present);
+        if ((r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) && present_id_out)
+            *present_id_out = present_id;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             b->present_out_of_date++;
             b->swapchain_stale = true;
@@ -1993,6 +2233,21 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             ZFG_LOGE("vkQueuePresentKHR failed: %s", vk_result_string(r));
             return ZerofgBridgeStatus::kVulkanError;
+        }
+        // MAILBOX cooldown: after enough mailbox presents, retry
+        // FIFO once (next present recreates via swapchain_stale).
+        // If acquires block sustainedly again the valve re-latches
+        // after 90 slow acquires, so worst case is a brief FIFO
+        // probe every ~1800 presents, not permanent MAILBOX.
+        if (b->prefer_mailbox &&
+            b->swapchain_present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+            ++b->mailbox_presents >= ZerofgBridge::kMailboxCooldownPresents) {
+            b->prefer_mailbox = false;
+            b->fifo_slow_acquires = 0;
+            b->mailbox_presents = 0;
+            b->swapchain_stale = true;
+            ZFG_LOGI("MAILBOX cooldown over (%llu presents); retrying FIFO",
+                     (unsigned long long)ZerofgBridge::kMailboxCooldownPresents);
         }
         return ZerofgBridgeStatus::kOk;
     }
@@ -2133,7 +2388,9 @@ ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled)
 }
 
 bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge) {
-    return bridge && bridge->config.enabled;
+    if (!bridge) return false;
+    std::lock_guard<std::mutex> lock(bridge->mutex);
+    return bridge->config.enabled;
 }
 
 ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
@@ -2143,6 +2400,11 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                                           uint32_t width, uint32_t height,
                                           int32_t ahb_format) {
     if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
+    if (!hardware_buffer) {
+        // Nothing to release; ownership never transferred.
+        ZFG_LOGE("on_frame: null hardware_buffer");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
     std::lock_guard<std::mutex> lock(bridge->mutex);
     const uint64_t arrival_us = now_us();
     if (bridge->failed_open) {
@@ -2171,7 +2433,24 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
     // hiccup does not wreck the pace; clamped to sane stream rates.
     if (bridge->last_arrival_us != 0) {
         uint64_t interval = arrival_us - bridge->last_arrival_us;
-        if (interval >= 4000 && interval <= 100000) {
+        // Stale pair: after a long arrival gap (stall, scene jump,
+        // reconnect) the stored previous frame is too old to
+        // interpolate against this one — it would smear across the
+        // gap. Drop the pair so this frame presents real-only, and
+        // do not learn the gap as the frame interval. Only once
+        // the EMA is established, so startup jitter cannot trip it.
+        uint64_t gap_limit = bridge->interval_ema_us * 2;
+        if (gap_limit < 80000) gap_limit = 80000;
+        if (bridge->interval_ema_us != 0 && interval > gap_limit) {
+            if (bridge->have_previous) {
+                ZFG_LOGI("on_frame: arrival gap %.1f ms (limit %.1f ms); "
+                         "dropping stale pair, real-only frame",
+                         interval / 1000.0, gap_limit / 1000.0);
+            }
+            bridge->have_previous = false;
+            bridge->previous = nullptr;
+            bridge->current = nullptr;
+        } else if (interval >= 4000 && interval <= 100000) {
             bridge->interval_ema_us = bridge->interval_ema_us == 0
                 ? interval
                 : (bridge->interval_ema_us * 7 + interval) / 8;
@@ -2318,6 +2597,17 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         }
 
         bool have_pair = bridge->have_previous && bridge->previous != nullptr;
+        if (have_pair && (bridge->previous->width != width ||
+                          bridge->previous->height != height)) {
+            ZFG_LOGI("on_frame: previous frame %ux%u vs current %ux%u; "
+                     "dropping stale pair, real-only frame",
+                     bridge->previous->width, bridge->previous->height,
+                     width, height);
+            bridge->have_previous = false;
+            bridge->previous = nullptr;
+            bridge->current = nullptr;
+            have_pair = false;
+        }
         if (have_pair) {
             st = generate_frame(bridge, bridge->previous, slot, cmd, context_index);
             if (st != ZerofgBridgeStatus::kOk) {
@@ -2363,14 +2653,23 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         // already fill the refresh). Async submission above and
         // the swapchain-recreate skip removed more latency than
         // this hold adds; timing log shows both numbers.
+        uint64_t s_present_id = 0;
+        bool s_dropped = false;
         if (have_pair) {
             st = present_image(bridge, bridge->generated_image, &bridge->generated_layout,
-                               width, height);
+                               width, height, &s_present_id, &s_dropped);
             if (st != ZerofgBridgeStatus::kOk) goto fail;
-            bridge->stats.generated_frames_presented++;
+            if (s_dropped) {
+                // S never reached the screen: count it skipped, and
+                // present R immediately (no pacing hold below).
+                bridge->stats.generated_frames_skipped++;
+            } else {
+                bridge->stats.generated_frames_presented++;
+            }
             uint64_t s_present_us = now_us();
             // R sat on screen from its present until S replaced it.
-            if (bridge->last_real_present_us != 0 && bridge->interval_ema_us >= 25000) {
+            if (!s_dropped && bridge->last_real_present_us != 0 &&
+                bridge->interval_ema_us >= 25000) {
                 uint64_t dur = s_present_us - bridge->last_real_present_us;
                 uint64_t half = bridge->interval_ema_us / 2;
                 uint64_t dev = dur > half ? dur - half : half - dur;
@@ -2378,10 +2677,50 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                 bridge->timing.r_dur_n++;
                 if (dev > bridge->timing.r_dur_max_dev) bridge->timing.r_dur_max_dev = dev;
             }
-            bridge->last_s_present_us = s_present_us;
+            bridge->last_s_present_us = s_dropped ? 0 : s_present_us;
 
             uint64_t interval = bridge->interval_ema_us;
-            if (interval >= 25000) {
+            if (!s_dropped && interval >= 25000 && bridge->present_wait_enabled &&
+                s_present_id != 0 && bridge->swapchain != VK_NULL_HANDLE) {
+                // Vsync-anchored hold: wait (bounded by the normal
+                // half-interval hold, so worst case = sleep pacing)
+                // until the driver reports S displayed, then hold
+                // R until just before S_display + interval/2 so
+                // FIFO latches R exactly one output interval after
+                // S on the real refresh grid. Timeout/error falls
+                // through to presenting R now / sleep pacing;
+                // an error disables present_wait for the session.
+                uint64_t hold_us = interval / 2;
+                VkResult wr = bridge->vkWaitForPresentKHR_(
+                    bridge->device, bridge->swapchain, s_present_id,
+                    hold_us * 1000ull);
+                uint64_t displayed_us = now_us();
+                if (wr == VK_SUCCESS) {
+                    bridge->timing.pw_display_sum += displayed_us - s_present_us;
+                    bridge->timing.pw_display_n++;
+                    uint64_t target = displayed_us + interval / 2;
+                    // Guard: never hold R past s_present + interval
+                    // (next S is due then); present 1 ms early so
+                    // the buffer is queued before the latch.
+                    uint64_t cap = s_present_us + interval;
+                    if (target > cap) target = cap;
+                    if (target > 1000) target -= 1000;
+                    uint64_t now = now_us();
+                    if (target > now) {
+                        uint64_t sleep_us = target - now;
+                        bridge->timing.pacing_sleep_sum += sleep_us;
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(sleep_us));
+                    }
+                } else if (wr == VK_TIMEOUT) {
+                    bridge->timing.pw_timeouts++;
+                    bridge->timing.pacing_sleep_sum += hold_us;
+                } else {
+                    ZFG_LOGE("vkWaitForPresentKHR failed: %s; disabling, sleep pacing",
+                             vk_result_string(wr));
+                    bridge->present_wait_enabled = false;
+                }
+            } else if (!s_dropped && interval >= 25000) {
                 // Even-cadence anchor: hold R until half an interval
                 // AFTER S was presented, not until last_R + interval.
                 // S can only be generated when frame N+1 arrives, so
@@ -2405,14 +2744,19 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                 }
             }
         }
-        st = present_image(bridge, slot->rgb_image, &slot->rgb_layout, width, height);
+        bool r_dropped = false;
+        st = present_image(bridge, slot->rgb_image, &slot->rgb_layout, width, height,
+                           nullptr, &r_dropped);
         if (st != ZerofgBridgeStatus::kOk) goto fail;
-        bridge->stats.real_frames_presented++;
-        bridge->last_real_present_us = now_us();
+        uint64_t r_present_us = now_us();
+        if (!r_dropped) {
+            bridge->stats.real_frames_presented++;
+            bridge->last_real_present_us = r_present_us;
+        }
         // S sat on screen from its present until R replaced it.
-        if (have_pair && bridge->last_s_present_us != 0 &&
+        if (!r_dropped && have_pair && bridge->last_s_present_us != 0 &&
             bridge->interval_ema_us >= 25000) {
-            uint64_t dur = bridge->last_real_present_us - bridge->last_s_present_us;
+            uint64_t dur = r_present_us - bridge->last_s_present_us;
             uint64_t half = bridge->interval_ema_us / 2;
             uint64_t dev = dur > half ? dur - half : half - dur;
             bridge->timing.s_dur_sum += dur;
@@ -2420,7 +2764,7 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
             if (dev > bridge->timing.s_dur_max_dev) bridge->timing.s_dur_max_dev = dev;
         }
 
-        uint64_t arrival_present = bridge->last_real_present_us - arrival_us;
+        uint64_t arrival_present = r_present_us - arrival_us;
         bridge->timing.arrival_present_sum += arrival_present;
         if (arrival_present > bridge->timing.arrival_present_max) {
             bridge->timing.arrival_present_max = arrival_present;
@@ -2435,7 +2779,8 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                      "interpolate avg %.2f worst %.2f ms, present-wait avg %.2f worst %.2f ms, "
                      "arrival->present avg %.2f worst %.2f ms, pacing hold avg %.2f ms, "
                      "S on-screen avg %.2f maxdev %.2f ms, R on-screen avg %.2f maxdev %.2f ms, "
-                     "swapchain skips %llu creates %llu, present suboptimal %llu "
+                     "mode %d acquire avg %.2f worst %.2f ms, pw-display avg %.2f ms "
+                     "timeouts %llu, swapchain skips %llu creates %llu, present suboptimal %llu "
                      "out-of-date %llu, acquire suboptimal %llu",
                      (unsigned long long)t.frames,
                      t.interval_n ? 1000000.0 / avg_ms(t.interval_sum, t.interval_n) / 1000.0 : 0.0,
@@ -2446,6 +2791,10 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                      avg_ms(t.pacing_sleep_sum, t.frames),
                      avg_ms(t.s_dur_sum, t.s_dur_n), t.s_dur_max_dev / 1000.0,
                      avg_ms(t.r_dur_sum, t.r_dur_n), t.r_dur_max_dev / 1000.0,
+                     (int)bridge->swapchain_present_mode,
+                     avg_ms(t.acquire_sum, t.acquire_n), t.acquire_max / 1000.0,
+                     avg_ms(t.pw_display_sum, t.pw_display_n),
+                     (unsigned long long)t.pw_timeouts,
                      (unsigned long long)bridge->swapchain_skips,
                      (unsigned long long)bridge->swapchain_creates,
                      (unsigned long long)bridge->present_suboptimal,
@@ -2499,7 +2848,16 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
         // real recreate is needed.
         VkSwapchainKHR old = bridge->swapchain;
         bridge->swapchain = VK_NULL_HANDLE;
-        return create_swapchain(bridge, old);
+        ZerofgBridgeStatus st = create_swapchain(bridge, old);
+        if (st != ZerofgBridgeStatus::kOk) {
+            // Fail open for the session: without this, on_frame
+            // would keep presenting into a dead swapchain/surface.
+            bridge->failed_open = true;
+            bridge->stats.failures++;
+            ZFG_LOGE("on_surface_changed: swapchain recreate failed (%s); failing open",
+                     zerofg_bridge_status_string(st));
+        }
+        return st;
     }
 
     // Genuinely new window: destroy swapchain BEFORE its surface
@@ -2508,6 +2866,16 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
     // surface and cannot be reused).
     ZFG_LOGI("on_surface_changed: new window (%dx%d), recreating surface + swapchain",
              ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+    // New window = new display conditions: clear the FIFO latency
+    // valve so the fresh swapchain starts FIFO again. (Not done on
+    // the same-window path above: that fires ~2x/frame and would
+    // defeat the valve and recreate-storm the swapchain.)
+    if (bridge->prefer_mailbox) {
+        ZFG_LOGI("on_surface_changed: clearing MAILBOX fallback, retrying FIFO");
+    }
+    bridge->prefer_mailbox = false;
+    bridge->fifo_slow_acquires = 0;
+    bridge->mailbox_presents = 0;
     if (bridge->device != VK_NULL_HANDLE && bridge->queue != VK_NULL_HANDLE)
         vkQueueWaitIdle(bridge->queue);
     bridge->window = window;
@@ -2526,12 +2894,25 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
                                                     &bridge->surface);
     if (r != VK_SUCCESS) {
         ZFG_LOGE("on_surface_changed: vkCreateAndroidSurfaceKHR failed: %s", vk_result_string(r));
+        // Surface/swapchain are null now; latch failed_open so
+        // on_frame early-rejects (releasing its buffer) instead of
+        // querying a null surface in create_swapchain.
+        bridge->failed_open = true;
+        bridge->stats.failures++;
         return ZerofgBridgeStatus::kVulkanError;
     }
-    return create_swapchain(bridge, VK_NULL_HANDLE);
+    ZerofgBridgeStatus st = create_swapchain(bridge, VK_NULL_HANDLE);
+    if (st != ZerofgBridgeStatus::kOk) {
+        bridge->failed_open = true;
+        bridge->stats.failures++;
+        ZFG_LOGE("on_surface_changed: swapchain create failed (%s); failing open",
+                 zerofg_bridge_status_string(st));
+    }
+    return st;
 }
 
 ZerofgBridgeStats zerofg_bridge_stats(const ZerofgBridge *bridge) {
     if (!bridge) return ZerofgBridgeStats{};
+    std::lock_guard<std::mutex> lock(bridge->mutex);
     return bridge->stats;
 }
