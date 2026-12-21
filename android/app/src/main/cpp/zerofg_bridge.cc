@@ -142,6 +142,11 @@ struct ZerofgBridge {
     std::vector<VkImage> swapchain_images;
     bool swapchain_stale = false;
     uint64_t swapchain_skips = 0;  // unchanged recreates skipped (see below)
+    uint64_t swapchain_creates = 0;  // actual vkCreateSwapchainKHR successes
+    uint64_t present_suboptimal = 0;  // VK_SUBOPTIMAL_KHR presents (see below)
+    uint64_t present_out_of_date = 0;
+    uint64_t acquire_suboptimal = 0;
+    bool suboptimal_logged = false;
 
     // Serialises on_frame (decoder thread) against on_surface_changed
     // (UI thread) and destroy. Previously a surface change could
@@ -839,8 +844,14 @@ static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
 }
 
 // ---------------------------------------------------------------------------
-// Swapchain. Created in create(), recreated in on_surface_changed() and
-// on VK_ERROR_OUT_OF_DATE_KHR / VK_SUBOPTIMAL_KHR.
+// Swapchain. Created in create(), recreated in on_surface_changed()
+// (only when extent/transform/format actually changed) and on
+// VK_ERROR_OUT_OF_DATE_KHR. VK_SUBOPTIMAL_KHR alone never recreates:
+// with preTransform=IDENTITY against a ROTATE_90 currentTransform the
+// driver returns SUBOPTIMAL on EVERY present (Ashton's 2026-12-20
+// 23:51 log: 10,242 recreates, skips 0, because SUBOPTIMAL set the
+// stale flag and defeated the skip-unchanged check). SUBOPTIMAL means
+// "presentable, but not optimal" — it can be presented indefinitely.
 // ---------------------------------------------------------------------------
 
 static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_swapchain) {
@@ -1002,6 +1013,7 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     b->swapchain_images.resize(count);
     vkGetSwapchainImagesKHR(b->device, b->swapchain, &count, b->swapchain_images.data());
     b->swapchain_stale = false;
+    b->swapchain_creates++;
     ZFG_LOGI("swapchain created: %ux%u format %d mode %d images %u", extent.width, extent.height,
              (int)chosen.format, (int)present_mode, count);
     return ZerofgBridgeStatus::kOk;
@@ -1793,8 +1805,9 @@ static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
 // even display time instead of R replacing S in the MAILBOX before
 // S is ever shown (uneven cadence reads as ghosting/judder).
 // On VK_ERROR_OUT_OF_DATE_KHR the swapchain is recreated and the
-// present is retried once. SUBOPTIMAL is presented once and the
-// swapchain is recreated on the next frame.
+// present is retried once. SUBOPTIMAL is counted and otherwise
+// ignored (see create_swapchain comment): recreating for it caused
+// a ~2x/frame recreate storm with vkQueueWaitIdle each time.
 // This is NOT the Independent Presenter: no pacing clock, no vsync
 // lattice, no display-cap learning. Measure the simple pacer first;
 // add the Presenter only if it stutters or judders.
@@ -1843,9 +1856,11 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         b->timing.present_wait_sum += acquire_dt;
         if (acquire_dt > b->timing.present_wait_max) b->timing.present_wait_max = acquire_dt;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            b->present_out_of_date++;
             b->swapchain_stale = true;
             continue;
         }
+        if (r == VK_SUBOPTIMAL_KHR) b->acquire_suboptimal++;
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             ZFG_LOGE("vkAcquireNextImageKHR failed: %s", vk_result_string(r));
             return ZerofgBridgeStatus::kVulkanError;
@@ -1952,10 +1967,22 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         present.pImageIndices = &image_index;
         r = vkQueuePresentKHR(b->queue, &present);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            b->present_out_of_date++;
             b->swapchain_stale = true;
             continue;
         }
-        if (r == VK_SUBOPTIMAL_KHR) b->swapchain_stale = true;
+        if (r == VK_SUBOPTIMAL_KHR) {
+            // Expected every present with IDENTITY preTransform vs
+            // ROTATE_90 currentTransform. Do NOT mark stale: that
+            // recreated the swapchain (with vkQueueWaitIdle) before
+            // the next present, ~2x/frame, defeating skip-unchanged.
+            b->present_suboptimal++;
+            if (!b->suboptimal_logged) {
+                b->suboptimal_logged = true;
+                ZFG_LOGI("present: VK_SUBOPTIMAL_KHR (expected with identity "
+                         "preTransform; presenting on, no recreate)");
+            }
+        }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
             ZFG_LOGE("vkQueuePresentKHR failed: %s", vk_result_string(r));
             return ZerofgBridgeStatus::kVulkanError;
@@ -2337,13 +2364,23 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
 
             uint64_t interval = bridge->interval_ema_us;
             if (interval >= 25000) {
-                // S was just queued; hold R for half an interval so
-                // S and R each get ~half the real-frame period on
-                // screen. (S cannot be shown earlier: it needs the
-                // current real frame, which just arrived.)
-                uint64_t sleep_us = interval / 2;
-                bridge->timing.pacing_sleep_sum += sleep_us;
-                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                // S was just queued; hold R until one full interval
+                // after the previous real present, so S and R each
+                // get ~half the real-frame period on screen. Deadline
+                // based, not a fixed half-interval sleep: if this
+                // frame arrived/presented late (network hiccup, slow
+                // present), the hold shrinks or vanishes instead of
+                // compounding the lateness into the next frame.
+                uint64_t now = now_us();
+                uint64_t target = bridge->last_real_present_us != 0
+                    ? bridge->last_real_present_us + interval
+                    : now + interval / 2;
+                if (target > now) {
+                    uint64_t sleep_us = target - now;
+                    if (sleep_us > interval / 2) sleep_us = interval / 2;
+                    bridge->timing.pacing_sleep_sum += sleep_us;
+                    std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                }
             }
         }
         st = present_image(bridge, slot->rgb_image, &slot->rgb_layout, width, height);
@@ -2365,7 +2402,8 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
             ZFG_LOGI("timing (%llu frames): input %.1f fps, convert avg %.2f worst %.2f ms, "
                      "interpolate avg %.2f worst %.2f ms, present-wait avg %.2f worst %.2f ms, "
                      "arrival->present avg %.2f worst %.2f ms, pacing hold avg %.2f ms, "
-                     "swapchain skips %llu",
+                     "swapchain skips %llu creates %llu, present suboptimal %llu "
+                     "out-of-date %llu, acquire suboptimal %llu",
                      (unsigned long long)t.frames,
                      t.interval_n ? 1000000.0 / avg_ms(t.interval_sum, t.interval_n) / 1000.0 : 0.0,
                      avg_ms(t.convert_sum, t.convert_n), t.convert_max / 1000.0,
@@ -2373,7 +2411,11 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                      avg_ms(t.present_wait_sum, t.frames), t.present_wait_max / 1000.0,
                      avg_ms(t.arrival_present_sum, t.frames), t.arrival_present_max / 1000.0,
                      avg_ms(t.pacing_sleep_sum, t.frames),
-                     (unsigned long long)bridge->swapchain_skips);
+                     (unsigned long long)bridge->swapchain_skips,
+                     (unsigned long long)bridge->swapchain_creates,
+                     (unsigned long long)bridge->present_suboptimal,
+                     (unsigned long long)bridge->present_out_of_date,
+                     (unsigned long long)bridge->acquire_suboptimal);
             bridge->timing = ZerofgBridge::TimingWindow{};
         }
     }

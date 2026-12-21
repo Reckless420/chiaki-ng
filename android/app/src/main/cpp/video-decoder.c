@@ -46,6 +46,7 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	decoder->output_format_known = false;
 	decoder->frame_sequence = 0;
 	decoder->consecutive_image_failures = 0;
+	decoder->dropped_stale_frames = 0;
 	return chiaki_mutex_init(&decoder->codec_mutex, false);
 }
 
@@ -517,6 +518,34 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 			if(decoder->frame_gen_enabled && decoder->bridge)
 			{
 				bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+				// Drop-to-live: if newer decoded frames are already
+				// waiting in the codec, this one is stale — release
+				// it unrendered and take the newest instead of
+				// presenting the backlog frame by frame. Without
+				// this, any slowdown (1080p + swapchain recreate
+				// storm, 2026-12-20) builds a queue in the codec
+				// that the output thread then plays out seconds
+				// behind live, because each stale frame still costs
+				// a bridge present + pacing hold. In steady state
+				// the next frame is not ready yet (this thread paces
+				// at the stream rate), so nothing is dropped.
+				// Decoded reference frames live inside the codec, so
+				// releasing an output buffer unrendered is safe.
+				while(info.size != 0 && !eos)
+				{
+					AMediaCodecBufferInfo next_info;
+					ssize_t next = AMediaCodec_dequeueOutputBuffer(decoder->codec, &next_info, 0);
+					if(next < 0)
+						break;
+					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
+					decoder->dropped_stale_frames++;
+					if(decoder->dropped_stale_frames == 1 || decoder->dropped_stale_frames % 300 == 0)
+						CHIAKI_LOGI(decoder->log, "Frame generation dropped stale decoded frame(s) to catch up to live (total %llu)",
+							(unsigned long long)decoder->dropped_stale_frames);
+					status = next;
+					info = next_info;
+					eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+				}
 				if(info.size != 0 && !eos)
 				{
 					if(!decoder->image_reader)

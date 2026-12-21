@@ -50,6 +50,7 @@ typedef struct android_chiaki_video_decoder_t
 	bool output_format_known; // set once the first frame's AHardwareBuffer is described
 	uint64_t frame_sequence; // strictly increasing, handed to the bridge
 	int consecutive_image_failures; // AImageReader acquire failures in a row; 5 = fail open
+	uint64_t dropped_stale_frames; // decoded frames skipped to catch up to live (frame-gen path)
 } AndroidChiakiVideoDecoder;
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
