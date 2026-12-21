@@ -73,19 +73,38 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		liftCapturedTouch()
 	}
 
-	// Called from StreamActivity.onCapturedPointerEvent while pointer
-	// capture is active. Returns true when the event was consumed as
+	// Called from the SurfaceView's OnCapturedPointerListener (set up
+	// in StreamActivity.setupPointerCapture) while pointer capture is
+	// active. Returns true when the event was consumed as
 	// PS touchpad input (so it never reaches the UI as a mouse click).
 	fun onCapturedPointerEvent(event: MotionEvent): Boolean
 	{
-		if(event.source and InputDevice.SOURCE_MOUSE != InputDevice.SOURCE_MOUSE)
+		// Accept every pointer source Android may deliver captured
+		// DS4-touchpad events with. The old check required
+		// SOURCE_MOUSE exactly; captured-pointer events commonly
+		// arrive as SOURCE_MOUSE_RELATIVE (and some builds report
+		// the DS4 touchpad as SOURCE_TOUCHPAD), so every event was
+		// rejected here and the touchpad did nothing at all while
+		// capture hid the cursor (2026-12-20 test).
+		val pointerSources = InputDevice.SOURCE_MOUSE or
+			InputDevice.SOURCE_MOUSE_RELATIVE or
+			InputDevice.SOURCE_TOUCHPAD
+		if(event.source and pointerSources == 0)
 			return false
 		when(event.actionMasked)
 		{
 			MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE ->
 			{
-				val dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-				val dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+				// Relative axes are the captured-pointer contract;
+				// fall back to X/Y deltas if a build reports the
+				// movement there instead (both zero = no move).
+				var dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+				var dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+				if(dx == 0f && dy == 0f)
+				{
+					dx = event.getAxisValue(MotionEvent.AXIS_X)
+					dy = event.getAxisValue(MotionEvent.AXIS_Y)
+				}
 				capturedTouchX = (capturedTouchX + dx).coerceIn(0f, (ControllerState.TOUCHPAD_WIDTH - 1u).toFloat())
 				capturedTouchY = (capturedTouchY + dy).coerceIn(0f, (ControllerState.TOUCHPAD_HEIGHT - 1u).toFloat())
 				val x = capturedTouchX.toUInt().toUShort()
@@ -99,21 +118,35 @@ class StreamInput(val context: Context, val preferences: Preferences)
 				controllerStateUpdated()
 				return true
 			}
-			MotionEvent.ACTION_BUTTON_PRESS ->
+			// Touchpad click: captured mode documents
+			// ACTION_BUTTON_PRESS/RELEASE, but some builds deliver
+			// ACTION_DOWN/UP for the primary button instead.
+			// Handle both so the click always lands.
+			MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_DOWN ->
 			{
-				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				if(event.actionMasked == MotionEvent.ACTION_DOWN ||
+					event.actionButton == MotionEvent.BUTTON_PRIMARY)
 				{
+					// A click is also a touch at the current spot.
+					if(capturedTouchId == null)
+						capturedTouchId = capturedTouchpadState.startTouch(
+							capturedTouchX.toUInt().toUShort(),
+							capturedTouchY.toUInt().toUShort())
+					capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
 					capturedTouchpadState.buttons = capturedTouchpadState.buttons or ControllerState.BUTTON_TOUCHPAD
 					controllerStateUpdated()
 					return true
 				}
 				return false
 			}
-			MotionEvent.ACTION_BUTTON_RELEASE ->
+			MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP ->
 			{
-				if(event.actionButton == MotionEvent.BUTTON_PRIMARY)
+				if(event.actionMasked == MotionEvent.ACTION_UP ||
+					event.actionButton == MotionEvent.BUTTON_PRIMARY)
 				{
 					capturedTouchpadState.buttons = capturedTouchpadState.buttons and ControllerState.BUTTON_TOUCHPAD.inv()
+					capturedTouchHandler.removeCallbacks(capturedTouchLiftRunnable)
+					capturedTouchHandler.postDelayed(capturedTouchLiftRunnable, 150)
 					controllerStateUpdated()
 					return true
 				}
@@ -255,6 +288,18 @@ class StreamInput(val context: Context, val preferences: Preferences)
 
 	fun onGenericMotionEvent(event: MotionEvent): Boolean
 	{
+		// Fallback: if pointer capture did not engage (request can
+		// silently fail before the view is attached/focused), DS4
+		// touchpad mouse events arrive here instead. Route them to
+		// the same touchpad handling and consume them so they never
+		// click on-screen controls. (Cursor may still be visible in
+		// this fallback; capture is the primary path.)
+		val pointerSources = InputDevice.SOURCE_MOUSE or
+			InputDevice.SOURCE_MOUSE_RELATIVE or
+			InputDevice.SOURCE_TOUCHPAD
+		if(event.source and pointerSources != 0 &&
+			event.source and InputDevice.SOURCE_CLASS_JOYSTICK == 0)
+			return onCapturedPointerEvent(event)
 		if(event.source and InputDevice.SOURCE_CLASS_JOYSTICK != InputDevice.SOURCE_CLASS_JOYSTICK)
 			return false
 		fun Float.signedAxis() = (this * Short.MAX_VALUE).toInt().toShort()
