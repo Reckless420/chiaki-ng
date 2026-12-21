@@ -92,6 +92,14 @@ class StreamActivity : AppCompatActivity()
 		binding.surfaceView.post {
 			if(!streamPointerCaptureWanted)
 				return@post
+			// SurfaceView is not focusable by default (and the
+			// layout does not set it), so requestFocus() silently
+			// failed and pointer capture never engaged. Making
+			// it focusable does not break the overlay switches:
+			// they are later siblings and stay tappable, and the
+			// SurfaceView is not clickable, so it takes no taps
+			// away from them.
+			binding.surfaceView.isFocusable = true
 			binding.surfaceView.requestFocus()
 			binding.surfaceView.requestPointerCapture()
 		}
