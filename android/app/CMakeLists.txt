@@ -50,39 +50,48 @@ if(CHIAKI_ZEROFG)
 	find_program(CHIAKI_GLSLANG_VALIDATOR glslangValidator REQUIRED)
 	find_program(CHIAKI_SPIRV_OPT spirv-opt REQUIRED)
 	set(CHIAKI_YUV2RGB_SPIRV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb_spirv.h")
-	if(EXISTS "${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py")
-		add_custom_command(
-			OUTPUT "${CHIAKI_YUV2RGB_SPIRV_HEADER}"
-			COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-			COMMAND "${Python3_EXECUTABLE}"
-				"${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py"
-				"${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/yuv2rgb.comp"
-				"${CHIAKI_YUV2RGB_SPIRV_HEADER}" "chiaki_yuv2rgb_spv"
-			DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/yuv2rgb.comp"
-				"${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py"
-			COMMENT "Compiling Chiaki YUV->RGB shader (yuv2rgb.comp)"
-			VERBATIM)
-	else()
-		# ZeroFG's shader script moved or was removed upstream: do the
-		# same job inline (glslangValidator + spirv-opt + word dump).
-		add_custom_command(
-			OUTPUT "${CHIAKI_YUV2RGB_SPIRV_HEADER}"
-			COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-			COMMAND "${CHIAKI_GLSLANG_VALIDATOR}"
-				"${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/yuv2rgb.comp"
-				-V --target-env vulkan1.3 -S comp
-				-o "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb.unoptimized.spv"
-			COMMAND "${CHIAKI_SPIRV_OPT}" -O
-				"${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb.unoptimized.spv"
-				-o "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb.spv"
-			COMMAND "${Python3_EXECUTABLE}" -c
-				"import struct,sys;data=open(sys.argv[1],'rb').read();words=struct.unpack('<%dI'%(len(data)//4),data);lines=['    '+', '.join('0x%08Xu'%w for w in words[i:i+6])+',' for i in range(0,len(words),6)];open(sys.argv[2],'w').write('#pragma once\\n#include <cstdint>\\n\\ninline constexpr uint32_t chiaki_yuv2rgb_spv[] = {\\n'+'\\n'.join(lines)+'\\n};\\n')"
-				"${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb.spv"
-				"${CHIAKI_YUV2RGB_SPIRV_HEADER}"
-			DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/yuv2rgb.comp"
-			COMMENT "Compiling Chiaki YUV->RGB shader (yuv2rgb.comp, inline fallback)"
-			VERBATIM)
-	endif()
+	set(CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb_external_spirv.h")
+	# Compile one bridge compute shader into a SPIR-V header. Two
+	# shaders: yuv2rgb.comp (two-plane NV12/P010) and
+	# yuv2rgb_external.comp (external-format YCbCr conversion, for
+	# vendor-private decoder buffers with no VkFormat).
+	function(chiaki_compile_bridge_shader SHADER_NAME HEADER_FILE SYMBOL)
+		if(EXISTS "${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py")
+			add_custom_command(
+				OUTPUT "${HEADER_FILE}"
+				COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+				COMMAND "${Python3_EXECUTABLE}"
+					"${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py"
+					"${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
+					"${HEADER_FILE}" "${SYMBOL}"
+				DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
+					"${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py"
+				COMMENT "Compiling Chiaki YUV->RGB shader (${SHADER_NAME}.comp)"
+				VERBATIM)
+		else()
+			# ZeroFG's shader script moved or was removed upstream: do
+			# the same job inline (glslangValidator + spirv-opt + word dump).
+			add_custom_command(
+				OUTPUT "${HEADER_FILE}"
+				COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+				COMMAND "${CHIAKI_GLSLANG_VALIDATOR}"
+					"${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
+					-V --target-env vulkan1.3 -S comp
+					-o "${CMAKE_CURRENT_BINARY_DIR}/generated/${SHADER_NAME}.unoptimized.spv"
+				COMMAND "${CHIAKI_SPIRV_OPT}" -O
+					"${CMAKE_CURRENT_BINARY_DIR}/generated/${SHADER_NAME}.unoptimized.spv"
+					-o "${CMAKE_CURRENT_BINARY_DIR}/generated/${SHADER_NAME}.spv"
+				COMMAND "${Python3_EXECUTABLE}" -c
+					"import struct,sys;data=open(sys.argv[1],'rb').read();words=struct.unpack('<%dI'%(len(data)//4),data);lines=['    '+', '.join('0x%08Xu'%w for w in words[i:i+6])+',' for i in range(0,len(words),6)];open(sys.argv[2],'w').write('#pragma once\\n#include <cstdint>\\n\\ninline constexpr uint32_t '+sys.argv[3]+'[] = {\\n'+'\\n'.join(lines)+'\\n};\\n')"
+					"${CMAKE_CURRENT_BINARY_DIR}/generated/${SHADER_NAME}.spv"
+					"${HEADER_FILE}" "${SYMBOL}"
+				DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
+				COMMENT "Compiling Chiaki YUV->RGB shader (${SHADER_NAME}.comp, inline fallback)"
+				VERBATIM)
+		endif()
+	endfunction()
+	chiaki_compile_bridge_shader(yuv2rgb "${CHIAKI_YUV2RGB_SPIRV_HEADER}" chiaki_yuv2rgb_spv)
+	chiaki_compile_bridge_shader(yuv2rgb_external "${CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER}" chiaki_yuv2rgb_external_spv)
 endif()
 
 add_library(chiaki-jni SHARED
@@ -100,7 +109,8 @@ if(CHIAKI_ZEROFG)
 	target_sources(chiaki-jni PRIVATE
 		src/main/cpp/zerofg_bridge.h
 		src/main/cpp/zerofg_bridge.cc
-		"${CHIAKI_YUV2RGB_SPIRV_HEADER}")
+		"${CHIAKI_YUV2RGB_SPIRV_HEADER}"
+		"${CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER}")
 	target_compile_definitions(chiaki-jni PRIVATE CHIAKI_ZEROFG_ENABLED)
 	target_include_directories(chiaki-jni PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 	target_link_libraries(chiaki-jni zerofg::zerofg)
