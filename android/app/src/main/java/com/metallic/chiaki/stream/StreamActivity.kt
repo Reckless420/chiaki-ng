@@ -86,8 +86,15 @@ class StreamActivity : AppCompatActivity()
 	{
 		if(!streamPointerCaptureWanted)
 			return
-		binding.surfaceView.requestFocus()
-		binding.surfaceView.requestPointerCapture()
+		// Post it: requestPointerCapture silently does nothing if
+		// the view is not attached/focused yet (onResume can run
+		// before that), which left the touchpad with no input.
+		binding.surfaceView.post {
+			if(!streamPointerCaptureWanted)
+				return@post
+			binding.surfaceView.requestFocus()
+			binding.surfaceView.requestPointerCapture()
+		}
 	}
 
 	override fun onCreate(savedInstanceState: Bundle?)
