@@ -66,7 +66,11 @@ class Preferences(context: Context)
 
 	val onScreenControlsEnabledKey get() = resources.getString(R.string.preferences_on_screen_controls_enabled_key)
 	var onScreenControlsEnabled
-		get() = sharedPreferences.getBoolean(onScreenControlsEnabledKey, true)
+		// Default OFF in this build: Ashton plays with a PS4 controller,
+		// so a fresh install shows no touch buttons. The in-stream
+		// "On-Screen Controls" switch still turns them back on and the
+		// choice is remembered.
+		get() = sharedPreferences.getBoolean(onScreenControlsEnabledKey, false)
 		set(value) { sharedPreferences.edit().putBoolean(onScreenControlsEnabledKey, value).apply() }
 
 	val touchpadOnlyEnabledKey get() = resources.getString(R.string.preferences_touchpad_only_enabled_key)
