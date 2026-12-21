@@ -47,14 +47,37 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include "yuv2rgb_spirv.h"
 
 #define ZFG_LOG_TAG "chiaki-zerofg"
-#define ZFG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, ZFG_LOG_TAG, __VA_ARGS__)
-#define ZFG_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, ZFG_LOG_TAG, __VA_ARGS__)
+
+// Session-log sink (see ZerofgBridgeConfig.log_fn). One bridge exists
+// at a time, so file-scope state is fine. Set in zerofg_bridge_create
+// BEFORE any Vulkan work so early failures are captured too; cleared
+// in zerofg_bridge_destroy. Every ZFG_LOGI/ZFG_LOGE goes to logcat
+// AND, when set, to Chiaki's session log with the same text — the
+// session log is what Ashton can actually share from the phone.
+static void (*g_log_fn)(void *user, int level, const char *msg) = nullptr;
+static void *g_log_user = nullptr;
+
+static void zfg_log(int level, const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    __android_log_print(level ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
+                        ZFG_LOG_TAG, "%s", buf);
+    if (g_log_fn) g_log_fn(g_log_user, level, buf);
+}
+
+#define ZFG_LOGI(...) zfg_log(0, __VA_ARGS__)
+#define ZFG_LOGE(...) zfg_log(1, __VA_ARGS__)
 
 // AHardwareBuffer format constants (API 26+). The NDK header did not
 // expose AHARDWAREBUFFER_FORMAT_YCbCr_420_888 in the GitHub build
@@ -639,11 +662,23 @@ static ZerofgBridgeStatus create_interpolator(ZerofgBridge *b) {
 static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_swapchain) {
     VkSurfaceCapabilitiesKHR caps = {};
     VkResult r = b->vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(b->physical_device, b->surface, &caps);
-    if (r != VK_SUCCESS) return ZerofgBridgeStatus::kVulkanError;
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("create_swapchain: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: %s",
+                 vk_result_string(r));
+        // Never leak the old swapchain: a leaked swapchain stays
+        // connected to the window's BufferQueue and blocks the
+        // fail-open stock decoder from ever showing a picture.
+        if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
+        return ZerofgBridgeStatus::kVulkanError;
+    }
 
     uint32_t format_count = 0;
     b->vkGetPhysicalDeviceSurfaceFormatsKHR_(b->physical_device, b->surface, &format_count, nullptr);
-    if (format_count == 0) return ZerofgBridgeStatus::kUnsupported;
+    if (format_count == 0) {
+        ZFG_LOGE("create_swapchain: surface reports no formats");
+        if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
+        return ZerofgBridgeStatus::kUnsupported;
+    }
     std::vector<VkSurfaceFormatKHR> formats(format_count);
     b->vkGetPhysicalDeviceSurfaceFormatsKHR_(b->physical_device, b->surface, &format_count, formats.data());
     VkSurfaceFormatKHR chosen = formats[0];
@@ -701,7 +736,15 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     sci.oldSwapchain = old_swapchain;
     r = vkCreateSwapchainKHR(b->device, &sci, nullptr, &b->swapchain);
     if (r != VK_SUCCESS) {
-        ZFG_LOGE("vkCreateSwapchainKHR failed: %s", vk_result_string(r));
+        ZFG_LOGE("vkCreateSwapchainKHR failed: %s (extent %ux%u format %d mode %d)",
+                 vk_result_string(r), extent.width, extent.height,
+                 (int)chosen.format, (int)present_mode);
+        b->swapchain = VK_NULL_HANDLE;
+        // Destroy the old swapchain too (see above): leaking it keeps
+        // the window connected to Vulkan and the fail-open stock
+        // decoder then renders into a window it cannot own — black
+        // screen even after fail-open (seen 2026-12-20).
+        if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
         return ZerofgBridgeStatus::kVulkanError;
     }
     if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, old_swapchain, nullptr);
@@ -1341,6 +1384,12 @@ ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
                                    uint32_t width, uint32_t height,
                                    const ZerofgBridgeConfig *config) {
     if (!window || !config || !config->enabled) return nullptr;
+    // Install the session-log sink first so even device-creation
+    // failures land in Chiaki's session log, not only logcat.
+    g_log_fn = config->log_fn;
+    g_log_user = config->log_user;
+    ZFG_LOGI("zerofg_bridge_create: starting (%ux%u, window %dx%d)", width, height,
+             ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     ZerofgBridge *b = new ZerofgBridge();
     b->config = *config;
     b->window = window;
@@ -1411,6 +1460,8 @@ void zerofg_bridge_destroy(ZerofgBridge *bridge) {
     if (b->surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(b->instance, b->surface, nullptr);
     if (b->instance != VK_NULL_HANDLE) vkDestroyInstance(b->instance, nullptr);
     delete b;
+    g_log_fn = nullptr;
+    g_log_user = nullptr;
 }
 
 ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled) {
@@ -1589,15 +1640,43 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
                                                     ANativeWindow *window) {
     if (!bridge) return ZerofgBridgeStatus::kNotInitialised;
     if (!window) return ZerofgBridgeStatus::kUnsupported;
+
+    // The decoder output thread may be presenting right now; wait for
+    // the queue to drain before touching surface/swapchain.
+    if (bridge->device != VK_NULL_HANDLE && bridge->queue != VK_NULL_HANDLE)
+        vkQueueWaitIdle(bridge->queue);
+
+    if (window == bridge->window && bridge->surface != VK_NULL_HANDLE) {
+        // Same window again. This is the NORMAL startup path, not an
+        // error: SurfaceHolder.surfaceChanged fires repeatedly (first
+        // layout, aspect adjust, ...) with the same Surface, and the
+        // decoder forwards every call here. The old code destroyed
+        // the VkSurfaceKHR while its swapchain was still alive and
+        // then passed that swapchain as oldSwapchain for a brand-new
+        // surface — invalid (oldSwapchain must come from the SAME
+        // surface), so vkCreateSwapchainKHR failed, frame-gen failed
+        // open before streaming even started, and the leaked old
+        // swapchain kept the window so even the stock picture never
+        // showed (Ashton's 2026-12-20 log). Keep the surface; just
+        // recreate the swapchain on it (picks up any size change).
+        ZFG_LOGI("on_surface_changed: same window (%dx%d), recreating swapchain only",
+                 ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
+        VkSwapchainKHR old = bridge->swapchain;
+        bridge->swapchain = VK_NULL_HANDLE;
+        return create_swapchain(bridge, old);
+    }
+
+    // Genuinely new window: destroy swapchain BEFORE its surface
+    // (Vulkan requires this order), then create the new surface and
+    // a fresh swapchain with no oldSwapchain (it belonged to the old
+    // surface and cannot be reused).
+    ZFG_LOGI("on_surface_changed: new window (%dx%d), recreating surface + swapchain",
+             ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     bridge->window = window;
-    // Recreate the swapchain on the new window (old swapchain passed
-    // in, so the driver can reuse its images). Do NOT recreate the
-    // device or the Interpolator; Resize() runs on the next frame if
-    // the size changed.
-    VkSwapchainKHR old = bridge->swapchain;
-    bridge->swapchain = VK_NULL_HANDLE;
-    // The surface itself is tied to the old window: destroy it and
-    // create a new one for the new window.
+    if (bridge->swapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(bridge->device, bridge->swapchain, nullptr);
+        bridge->swapchain = VK_NULL_HANDLE;
+    }
     if (bridge->surface != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(bridge->instance, bridge->surface, nullptr);
         bridge->surface = VK_NULL_HANDLE;
@@ -1608,11 +1687,10 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
     VkResult r = bridge->vkCreateAndroidSurfaceKHR_(bridge->instance, &surface_info, nullptr,
                                                     &bridge->surface);
     if (r != VK_SUCCESS) {
-        ZFG_LOGE("on_surface_changed: new surface failed: %s", vk_result_string(r));
-        if (old != VK_NULL_HANDLE) vkDestroySwapchainKHR(bridge->device, old, nullptr);
+        ZFG_LOGE("on_surface_changed: vkCreateAndroidSurfaceKHR failed: %s", vk_result_string(r));
         return ZerofgBridgeStatus::kVulkanError;
     }
-    return create_swapchain(bridge, old);
+    return create_swapchain(bridge, VK_NULL_HANDLE);
 }
 
 ZerofgBridgeStats zerofg_bridge_stats(const ZerofgBridge *bridge) {

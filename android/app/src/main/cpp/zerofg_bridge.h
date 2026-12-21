@@ -68,6 +68,12 @@ typedef struct ZerofgBridgeConfig {
     bool enabled;                // Settings toggle; off = stock path, bridge never created
     float phase;                 // x2 midpoint (0.5f). Do not change in this pass.
     uint32_t frame_context_count;  // 3 (2 in flight + 1 spare, x2)
+    // Optional session-log sink: every bridge log line (info + error,
+    // with step and error code) is forwarded here in addition to
+    // logcat, so a failure reason lands in Chiaki's session log file
+    // that Ashton can share. level: 0 = info, 1 = error. May be NULL.
+    void (*log_fn)(void *user, int level, const char *msg);
+    void *log_user;
 } ZerofgBridgeConfig;
 
 // Result of every bridge call that can fail. The decoder's rule is simple:

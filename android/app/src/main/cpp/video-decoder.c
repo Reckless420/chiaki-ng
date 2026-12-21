@@ -49,6 +49,22 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	return chiaki_mutex_init(&decoder->codec_mutex, false);
 }
 
+#ifdef CHIAKI_ZEROFG_ENABLED
+// Bridge log sink: forwards every bridge line into the Chiaki session
+// log (in addition to logcat) so failure reasons are visible in the
+// log file Ashton shares. level: 0 = info, 1 = error.
+static void bridge_log_sink(void *user, int level, const char *msg)
+{
+	ChiakiLog *log = (ChiakiLog *)user;
+	if(!log)
+		return;
+	if(level)
+		CHIAKI_LOGE(log, "ZeroFG: %s", msg);
+	else
+		CHIAKI_LOGI(log, "ZeroFG: %s", msg);
+}
+#endif
+
 // Destroy the bridge if one exists. Safe to call with no bridge.
 // (No-op when the bridge is not compiled in.)
 static void destroy_bridge(AndroidChiakiVideoDecoder *decoder)
@@ -291,7 +307,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 				// killing the decoder here would deadlock (it joins
 				// the output thread).
 				decoder->frame_gen_failed = true;
-				CHIAKI_LOGE(decoder->log, "Frame-gen surface change failed; will fall back to stock path");
+				CHIAKI_LOGE(decoder->log, "Frame-gen surface change failed (%s); will fall back to stock path",
+					zerofg_bridge_status_string(st));
 			}
 			chiaki_mutex_unlock(&decoder->codec_mutex);
 			return;
@@ -322,6 +339,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		bridge_config.enabled = true;
 		bridge_config.phase = 0.5f;
 		bridge_config.frame_context_count = 3;
+		bridge_config.log_fn = bridge_log_sink;
+		bridge_config.log_user = decoder->log;
 		decoder->bridge = zerofg_bridge_create(decoder->window, (uint32_t)decoder->target_width,
 			(uint32_t)decoder->target_height, &bridge_config);
 		if(!decoder->bridge)
@@ -467,7 +486,11 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 #endif
 
 		AMediaCodecBufferInfo info;
-		ssize_t status = AMediaCodec_dequeueOutputBuffer(decoder->codec, &info, -1);
+		// 100 ms timeout (not infinite): the loop must re-check the
+		// fail-open / shutdown flags even when no frames are flowing
+		// (e.g. a surface-change failure before streaming starts used
+		// to sit unhandled until the first frame arrived).
+		ssize_t status = AMediaCodec_dequeueOutputBuffer(decoder->codec, &info, 100000);
 		if(status >= 0)
 		{
 #ifdef CHIAKI_ZEROFG_ENABLED
@@ -486,13 +509,16 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 					// surface, then pull the image back out of the
 					// reader. The image may take a moment to
 					// arrive, so poll briefly (up to ~50ms).
+					// acquireLatestImage (not Next): if frames
+					// queued up, stale ones are dropped instead of
+					// presented late — lower latency, no queueing.
 					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, true);
 					AImage *image = NULL;
 					media_status_t img_status = AMEDIA_OK;
 					int tries = 0;
 					do
 					{
-						img_status = AImageReader_acquireNextImage(decoder->image_reader, &image);
+						img_status = AImageReader_acquireLatestImage(decoder->image_reader, &image);
 						if(img_status == AMEDIA_OK && image)
 							break;
 						if(tries++ >= 50)
@@ -502,7 +528,7 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 					if(img_status != AMEDIA_OK || !image)
 					{
 						decoder->consecutive_image_failures++;
-						CHIAKI_LOGE(decoder->log, "AImageReader_acquireNextImage() failed: %d (failure %d in a row)", (int)img_status, decoder->consecutive_image_failures);
+						CHIAKI_LOGE(decoder->log, "AImageReader_acquireLatestImage() failed: %d (failure %d in a row)", (int)img_status, decoder->consecutive_image_failures);
 						if(decoder->consecutive_image_failures >= 5)
 						{
 							android_chiaki_video_decoder_fail_open(decoder);
