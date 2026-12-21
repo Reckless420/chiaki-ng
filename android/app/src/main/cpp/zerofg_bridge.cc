@@ -255,11 +255,18 @@ struct ZerofgBridge {
         uint64_t arrival_present_sum = 0, arrival_present_max = 0;
         uint64_t interval_sum = 0, interval_n = 0;
         uint64_t pacing_sleep_sum = 0;
+        // Present-to-present durations: how long S and R each sat
+        // on screen before the next present replaced them. Even
+        // x2 cadence = both ~interval/2. Uneven split (e.g. 19/14
+        // ms at 30 fps in) reads as judder/ghosting on spins.
+        uint64_t s_dur_sum = 0, s_dur_n = 0, s_dur_max_dev = 0;
+        uint64_t r_dur_sum = 0, r_dur_n = 0, r_dur_max_dev = 0;
     };
     TimingWindow timing;
     uint64_t last_arrival_us = 0;
     uint64_t interval_ema_us = 0;       // smoothed input frame interval
     uint64_t last_real_present_us = 0;  // when R was last queued to present
+    uint64_t last_s_present_us = 0;     // when S was last queued to present
 
     bool failed_open = false;
     ZerofgBridgeStats stats;
@@ -2361,20 +2368,35 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                                width, height);
             if (st != ZerofgBridgeStatus::kOk) goto fail;
             bridge->stats.generated_frames_presented++;
+            uint64_t s_present_us = now_us();
+            // R sat on screen from its present until S replaced it.
+            if (bridge->last_real_present_us != 0 && bridge->interval_ema_us >= 25000) {
+                uint64_t dur = s_present_us - bridge->last_real_present_us;
+                uint64_t half = bridge->interval_ema_us / 2;
+                uint64_t dev = dur > half ? dur - half : half - dur;
+                bridge->timing.r_dur_sum += dur;
+                bridge->timing.r_dur_n++;
+                if (dev > bridge->timing.r_dur_max_dev) bridge->timing.r_dur_max_dev = dev;
+            }
+            bridge->last_s_present_us = s_present_us;
 
             uint64_t interval = bridge->interval_ema_us;
             if (interval >= 25000) {
-                // S was just queued; hold R until one full interval
-                // after the previous real present, so S and R each
-                // get ~half the real-frame period on screen. Deadline
-                // based, not a fixed half-interval sleep: if this
-                // frame arrived/presented late (network hiccup, slow
-                // present), the hold shrinks or vanishes instead of
-                // compounding the lateness into the next frame.
+                // Even-cadence anchor: hold R until half an interval
+                // AFTER S was presented, not until last_R + interval.
+                // S can only be generated when frame N+1 arrives, so
+                // S is inherently presented ~one interval after R(N)
+                // was generated; anchoring R(N+1) to last_R+interval
+                // gave R ~19 ms and S ~14 ms on screen (log pacing
+                // hold avg ~14 ms at 30 fps in) — uneven cadence
+                // that reads as judder/ghosting on camera spins.
+                // Anchoring to S+interval/2 makes both durations
+                // ~interval/2 in steady state, at a cost of ~2-3 ms
+                // extra hold. A late arrival shifts S and R together
+                // and the next on-time cycle self-corrects; the hold
+                // is still capped at half an interval.
                 uint64_t now = now_us();
-                uint64_t target = bridge->last_real_present_us != 0
-                    ? bridge->last_real_present_us + interval
-                    : now + interval / 2;
+                uint64_t target = s_present_us + interval / 2;
                 if (target > now) {
                     uint64_t sleep_us = target - now;
                     if (sleep_us > interval / 2) sleep_us = interval / 2;
@@ -2387,6 +2409,16 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         if (st != ZerofgBridgeStatus::kOk) goto fail;
         bridge->stats.real_frames_presented++;
         bridge->last_real_present_us = now_us();
+        // S sat on screen from its present until R replaced it.
+        if (have_pair && bridge->last_s_present_us != 0 &&
+            bridge->interval_ema_us >= 25000) {
+            uint64_t dur = bridge->last_real_present_us - bridge->last_s_present_us;
+            uint64_t half = bridge->interval_ema_us / 2;
+            uint64_t dev = dur > half ? dur - half : half - dur;
+            bridge->timing.s_dur_sum += dur;
+            bridge->timing.s_dur_n++;
+            if (dev > bridge->timing.s_dur_max_dev) bridge->timing.s_dur_max_dev = dev;
+        }
 
         uint64_t arrival_present = bridge->last_real_present_us - arrival_us;
         bridge->timing.arrival_present_sum += arrival_present;
@@ -2402,6 +2434,7 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
             ZFG_LOGI("timing (%llu frames): input %.1f fps, convert avg %.2f worst %.2f ms, "
                      "interpolate avg %.2f worst %.2f ms, present-wait avg %.2f worst %.2f ms, "
                      "arrival->present avg %.2f worst %.2f ms, pacing hold avg %.2f ms, "
+                     "S on-screen avg %.2f maxdev %.2f ms, R on-screen avg %.2f maxdev %.2f ms, "
                      "swapchain skips %llu creates %llu, present suboptimal %llu "
                      "out-of-date %llu, acquire suboptimal %llu",
                      (unsigned long long)t.frames,
@@ -2411,6 +2444,8 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                      avg_ms(t.present_wait_sum, t.frames), t.present_wait_max / 1000.0,
                      avg_ms(t.arrival_present_sum, t.frames), t.arrival_present_max / 1000.0,
                      avg_ms(t.pacing_sleep_sum, t.frames),
+                     avg_ms(t.s_dur_sum, t.s_dur_n), t.s_dur_max_dev / 1000.0,
+                     avg_ms(t.r_dur_sum, t.r_dur_n), t.r_dur_max_dev / 1000.0,
                      (unsigned long long)bridge->swapchain_skips,
                      (unsigned long long)bridge->swapchain_creates,
                      (unsigned long long)bridge->present_suboptimal,
