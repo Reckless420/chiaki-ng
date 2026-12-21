@@ -771,6 +771,32 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     uint32_t image_count = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && image_count > caps.maxImageCount) image_count = caps.maxImageCount;
 
+    // Orientation: render in window orientation and let the compositor
+    // rotate for display (preTransform = IDENTITY). The previous code
+    // set preTransform = caps.currentTransform, which promises the
+    // image is ALREADY rotated by that transform — but present_image()
+    // blits unrotated. In landscape currentTransform is ROTATE_90/270
+    // on a portrait-native panel, so the compositor displayed the
+    // landscape frame rotated into a vertical, cropped/zoomed picture
+    // (Ashton's 2026-12-20 test). IDENTITY costs a compositor rotation
+    // but is correct in both orientations; rendering pre-rotated for
+    // the perf win would need a rotated blit, not worth it here.
+    VkSurfaceTransformFlagBitsKHR pre_transform = caps.currentTransform;
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    } else {
+        ZFG_LOGI("create_swapchain: IDENTITY transform not supported (supported 0x%x), "
+                 "falling back to currentTransform 0x%x",
+                 (unsigned)caps.supportedTransforms, (unsigned)caps.currentTransform);
+    }
+    ZFG_LOGI("create_swapchain: stream %ux%u window %dx%d currentExtent %ux%u extent %ux%u "
+             "currentTransform 0x%x preTransform 0x%x supportedTransforms 0x%x recreate=%d",
+             b->width, b->height, ANativeWindow_getWidth(b->window),
+             ANativeWindow_getHeight(b->window), caps.currentExtent.width,
+             caps.currentExtent.height, extent.width, extent.height,
+             (unsigned)caps.currentTransform, (unsigned)pre_transform,
+             (unsigned)caps.supportedTransforms, old_swapchain != VK_NULL_HANDLE ? 1 : 0);
+
     VkSwapchainCreateInfoKHR sci = {};
     sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     sci.surface = b->surface;
@@ -781,7 +807,7 @@ static ZerofgBridgeStatus create_swapchain(ZerofgBridge *b, VkSwapchainKHR old_s
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    sci.preTransform = pre_transform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     sci.presentMode = present_mode;
     sci.clipped = VK_TRUE;
@@ -1646,8 +1672,40 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         blit.srcOffsets[1].z = 1;
         blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         blit.dstSubresource.layerCount = 1;
-        blit.dstOffsets[1].x = (int32_t)b->swapchain_extent.width;
-        blit.dstOffsets[1].y = (int32_t)b->swapchain_extent.height;
+        // The AspectRatioFrameLayout normally shapes the SurfaceView to
+        // the video aspect (FIT/ZOOM/STRETCH are layout decisions), so
+        // a full-extent blit is correct. Guard only the transposed
+        // case — swapchain portrait while stream is landscape or vice
+        // versa (transient rotation extent, or a full-screen surface):
+        // letterbox centred with black bars instead of stretching the
+        // frame sideways/zoomed. Same-orientation aspect differences
+        // (user-picked STRETCH) are left alone.
+        int32_t dst_x0 = 0, dst_y0 = 0;
+        int32_t dst_x1 = (int32_t)b->swapchain_extent.width;
+        int32_t dst_y1 = (int32_t)b->swapchain_extent.height;
+        bool stream_landscape = width >= height;
+        bool extent_landscape = b->swapchain_extent.width >= b->swapchain_extent.height;
+        if (stream_landscape != extent_landscape && width > 0 && height > 0) {
+            float scale = std::min((float)b->swapchain_extent.width / (float)width,
+                                   (float)b->swapchain_extent.height / (float)height);
+            int32_t dw = (int32_t)(width * scale);
+            int32_t dh = (int32_t)(height * scale);
+            dst_x0 = ((int32_t)b->swapchain_extent.width - dw) / 2;
+            dst_y0 = ((int32_t)b->swapchain_extent.height - dh) / 2;
+            dst_x1 = dst_x0 + dw;
+            dst_y1 = dst_y0 + dh;
+            VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            VkImageSubresourceRange range = {};
+            range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            range.levelCount = 1;
+            range.layerCount = 1;
+            vkCmdClearColorImage(cmd, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &black, 1, &range);
+        }
+        blit.dstOffsets[0].x = dst_x0;
+        blit.dstOffsets[0].y = dst_y0;
+        blit.dstOffsets[1].x = dst_x1;
+        blit.dstOffsets[1].y = dst_y1;
         blit.dstOffsets[1].z = 1;
         vkCmdBlitImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
