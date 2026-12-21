@@ -2020,7 +2020,7 @@ ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
 void zerofg_bridge_destroy(ZerofgBridge *bridge) {
     if (!bridge) return;
     ZerofgBridge *b = bridge;
-    std::lock_guard<std::mutex> lock(b->mutex);
+    std::unique_lock<std::mutex> lock(b->mutex);  // unique_lock: unlock() before delete below
     if (b->device != VK_NULL_HANDLE && b->queue != VK_NULL_HANDLE) {
         vkQueueWaitIdle(b->queue);
     }
