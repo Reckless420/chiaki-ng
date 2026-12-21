@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "yuv2rgb_spirv.h"
+#include "yuv2rgb_external_spirv.h"
 
 #define ZFG_LOG_TAG "chiaki-zerofg"
 
@@ -118,6 +119,12 @@ struct ZerofgBridge {
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR vkGetPhysicalDeviceSurfaceFormatsKHR_ = nullptr;
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR vkGetPhysicalDeviceSurfacePresentModesKHR_ = nullptr;
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID vkGetAndroidHardwareBufferPropertiesANDROID_ = nullptr;
+    // Vulkan 1.1 core, but the Android loader only exports 1.0 entry
+    // points directly (see create_vulkan_device), so resolve these
+    // via vkGetDeviceProcAddr like everything else 1.1+.
+    PFN_vkCreateSamplerYcbcrConversion vkCreateSamplerYcbcrConversion_ = nullptr;
+    PFN_vkDestroySamplerYcbcrConversion vkDestroySamplerYcbcrConversion_ = nullptr;
+    bool ycbcr_conversion_supported = false;
 
     // Swapchain on `window`.
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -134,6 +141,23 @@ struct ZerofgBridge {
     VkDescriptorPool convert_pool = VK_NULL_HANDLE;
     VkDescriptorSet convert_sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSampler convert_sampler = VK_NULL_HANDLE;
+
+    // External-format YUV -> RGB conversion (yuv2rgb_external.comp).
+    // Built lazily on the first frame whose buffer has no VkFormat,
+    // only an externalFormat (vendor-private decoder format, e.g.
+    // 0x7FA30C06 on the S25+): the YCbCr conversion + immutable
+    // sampler must exist before the descriptor layout can be made,
+    // and the externalFormat value is only known from a real frame.
+    uint64_t external_format_value = 0;  // cached; 0 = not created yet
+    VkSamplerYcbcrConversion external_conversion = VK_NULL_HANDLE;
+    VkSampler external_sampler = VK_NULL_HANDLE;
+    VkShaderModule external_shader = VK_NULL_HANDLE;
+    VkDescriptorSetLayout external_layout = VK_NULL_HANDLE;
+    VkPipelineLayout external_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline external_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool external_pool = VK_NULL_HANDLE;
+    VkDescriptorSet external_convert_sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool import_props_logged = false;  // log buffer props once, first frame
 
     // ZeroFG.
     std::unique_ptr<zerofg::Interpolator> interpolator;
@@ -507,6 +531,14 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     VkPhysicalDeviceVulkan13Features features13 = {};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     features13.synchronization2 = VK_TRUE;
+    // samplerYcbcrConversion (Vulkan 1.1 core feature): required to
+    // sample decoder buffers the driver exposes only as an opaque
+    // externalFormat (vendor-private format, no VkFormat). Enabled
+    // below only if the device reports support; without it those
+    // buffers fail open exactly as before.
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_features = {};
+    ycbcr_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    features13.pNext = &ycbcr_features;
     VkPhysicalDeviceFeatures2 features2 = {};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &features13;
@@ -516,6 +548,9 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     // run with the feature off while Capabilities claims it is on).
     VkPhysicalDeviceVulkan13Features supported13 = {};
     supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures supported_ycbcr = {};
+    supported_ycbcr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    supported13.pNext = &supported_ycbcr;
     VkPhysicalDeviceFeatures2 supported2 = {};
     supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     supported2.pNext = &supported13;
@@ -536,6 +571,11 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
         ZFG_LOGE("device lacks synchronization2 or shaderStorageImageExtendedFormats");
         return ZerofgBridgeStatus::kUnsupported;
     }
+    b->ycbcr_conversion_supported = supported_ycbcr.samplerYcbcrConversion == VK_TRUE;
+    ycbcr_features.samplerYcbcrConversion =
+        b->ycbcr_conversion_supported ? VK_TRUE : VK_FALSE;
+    ZFG_LOGI("samplerYcbcrConversion supported: %s",
+             b->ycbcr_conversion_supported ? "yes" : "no");
 
     float queue_priority = 1.0f;
     VkDeviceQueueCreateInfo qci = {};
@@ -564,6 +604,18 @@ static ZerofgBridgeStatus create_vulkan_device(ZerofgBridge *b) {
     if (!b->vkGetAndroidHardwareBufferPropertiesANDROID_) {
         ZFG_LOGE("vkGetAndroidHardwareBufferPropertiesANDROID missing");
         return ZerofgBridgeStatus::kUnsupported;
+    }
+    b->vkCreateSamplerYcbcrConversion_ =
+        reinterpret_cast<PFN_vkCreateSamplerYcbcrConversion>(
+            vkGetDeviceProcAddr(b->device, "vkCreateSamplerYcbcrConversion"));
+    b->vkDestroySamplerYcbcrConversion_ =
+        reinterpret_cast<PFN_vkDestroySamplerYcbcrConversion>(
+            vkGetDeviceProcAddr(b->device, "vkDestroySamplerYcbcrConversion"));
+    if (!b->vkCreateSamplerYcbcrConversion_ || !b->vkDestroySamplerYcbcrConversion_) {
+        // Not fatal: plane-format buffers still work. External-format
+        // buffers will fail open with a clear log line.
+        ZFG_LOGE("vkCreateSamplerYcbcrConversion missing; external-format buffers unsupported");
+        b->ycbcr_conversion_supported = false;
     }
 
     VkCommandPoolCreateInfo pci = {};
@@ -864,6 +916,191 @@ static ZerofgBridgeStatus create_convert_pipeline(ZerofgBridge *b) {
 }
 
 // ---------------------------------------------------------------------------
+// External-format YUV -> RGB pipeline (yuv2rgb_external.comp).
+//
+// For decoder buffers with no VkFormat, only an opaque externalFormat
+// (vendor-private gralloc format 0x7FA30C06 on Ashton's S25+ — the
+// driver reported "format undefined" on 2026-12-20, which is why the
+// plane path can never import them). The GPU converts YCbCr -> RGB
+// in hardware via a VkSamplerYcbcrConversion built from the driver's
+// suggested model/range/offsets. Built lazily on the first such
+// frame because the externalFormat value comes from the buffer
+// itself; cached afterwards (it cannot change mid-stream — if it
+// somehow does, we fail open rather than rebuild under live slots).
+// ---------------------------------------------------------------------------
+
+static ZerofgBridgeStatus ensure_external_pipeline(
+    ZerofgBridge *b, const VkAndroidHardwareBufferFormatPropertiesANDROID *format_props) {
+    if (b->external_pipeline != VK_NULL_HANDLE) {
+        if (b->external_format_value == format_props->externalFormat)
+            return ZerofgBridgeStatus::kOk;
+        ZFG_LOGE("externalFormat changed mid-stream (0x%llx -> 0x%llx); failing open",
+                 (unsigned long long)b->external_format_value,
+                 (unsigned long long)format_props->externalFormat);
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+    if (!b->ycbcr_conversion_supported) {
+        ZFG_LOGE("external-format buffer but samplerYcbcrConversion unsupported on this device");
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+    if ((format_props->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+        ZFG_LOGE("external format 0x%llx is not samplable (formatFeatures 0x%x)",
+                 (unsigned long long)format_props->externalFormat,
+                 (unsigned)format_props->formatFeatures);
+        return ZerofgBridgeStatus::kUnsupported;
+    }
+    // Chroma filtering: LINEAR only if the driver advertises it for
+    // YCbCr conversion; the sampler's mag/min filter must match the
+    // conversion's chromaFilter.
+    VkFilter chroma_filter =
+        (format_props->formatFeatures &
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
+            ? VK_FILTER_LINEAR
+            : VK_FILTER_NEAREST;
+
+    VkExternalFormatANDROID external_format = {};
+    external_format.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    external_format.externalFormat = format_props->externalFormat;
+    VkSamplerYcbcrConversionCreateInfo conversion_info = {};
+    conversion_info.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+    conversion_info.pNext = &external_format;
+    conversion_info.format = VK_FORMAT_UNDEFINED;  // external format instead
+    conversion_info.ycbcrModel = format_props->suggestedYcbcrModel;
+    conversion_info.ycbcrRange = format_props->suggestedYcbcrRange;
+    conversion_info.components = format_props->samplerYcbcrConversionComponents;
+    conversion_info.xChromaOffset = format_props->suggestedXChromaOffset;
+    conversion_info.yChromaOffset = format_props->suggestedYChromaOffset;
+    conversion_info.chromaFilter = chroma_filter;
+    conversion_info.forceExplicitReconstruction = VK_FALSE;
+    VkResult r = b->vkCreateSamplerYcbcrConversion_(b->device, &conversion_info, nullptr,
+                                                    &b->external_conversion);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("vkCreateSamplerYcbcrConversion failed: %s (externalFormat 0x%llx)",
+                 vk_result_string(r), (unsigned long long)format_props->externalFormat);
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkSamplerYcbcrConversionInfo sampler_conversion = {};
+    sampler_conversion.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+    sampler_conversion.conversion = b->external_conversion;
+    VkSamplerCreateInfo sci = {};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.pNext = &sampler_conversion;
+    sci.magFilter = chroma_filter;
+    sci.minFilter = chroma_filter;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    r = vkCreateSampler(b->device, &sci, nullptr, &b->external_sampler);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external sampler creation failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkShaderModuleCreateInfo smci = {};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof(chiaki_yuv2rgb_external_spv);
+    smci.pCode = chiaki_yuv2rgb_external_spv;
+    r = vkCreateShaderModule(b->device, &smci, nullptr, &b->external_shader);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external convert shader module failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    // Binding 0 carries the conversion sampler as an IMMUTABLE
+    // sampler (required for YCbCr conversion). Binding 2 is the RGB
+    // storage image, same as the plane path; there is no binding 1.
+    VkDescriptorSetLayoutBinding bindings[2] = {};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[0].pImmutableSamplers = &b->external_sampler;
+    bindings[1].binding = 2;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dlci = {};
+    dlci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dlci.bindingCount = 2;
+    dlci.pBindings = bindings;
+    r = vkCreateDescriptorSetLayout(b->device, &dlci, nullptr, &b->external_layout);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external descriptor layout failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkPushConstantRange push = {};
+    push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push.offset = 0;
+    push.size = sizeof(YuvPushConstants);
+    VkPipelineLayoutCreateInfo plci = {};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &b->external_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &push;
+    r = vkCreatePipelineLayout(b->device, &plci, nullptr, &b->external_pipeline_layout);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external pipeline layout failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkComputePipelineCreateInfo cpci = {};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = b->external_shader;
+    cpci.stage.pName = "main";
+    cpci.layout = b->external_pipeline_layout;
+    r = vkCreateComputePipelines(b->device, VK_NULL_HANDLE, 1, &cpci, nullptr,
+                                 &b->external_pipeline);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external convert compute pipeline failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkDescriptorPoolSize pool_sizes[2] = {};
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[0].descriptorCount = 3;  // 1 per set x 3 sets
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    pool_sizes[1].descriptorCount = 3;
+    VkDescriptorPoolCreateInfo dpci = {};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 3;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = pool_sizes;
+    r = vkCreateDescriptorPool(b->device, &dpci, nullptr, &b->external_pool);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external descriptor pool failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    VkDescriptorSetLayout layouts[3] = {b->external_layout, b->external_layout,
+                                        b->external_layout};
+    VkDescriptorSetAllocateInfo dsai = {};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = b->external_pool;
+    dsai.descriptorSetCount = 3;
+    dsai.pSetLayouts = layouts;
+    r = vkAllocateDescriptorSets(b->device, &dsai, b->external_convert_sets);
+    if (r != VK_SUCCESS) {
+        ZFG_LOGE("external descriptor sets failed: %s", vk_result_string(r));
+        return ZerofgBridgeStatus::kVulkanError;
+    }
+    for (int i = 0; i < 3; i++) b->slots[i].external_convert_set = b->external_convert_sets[i];
+
+    b->external_format_value = format_props->externalFormat;
+    ZFG_LOGI("external-format pipeline ready: externalFormat 0x%llx model %d range %d "
+             "chromaFilter %d formatFeatures 0x%x",
+             (unsigned long long)format_props->externalFormat,
+             (int)format_props->suggestedYcbcrModel, (int)format_props->suggestedYcbcrRange,
+             (int)chroma_filter, (unsigned)format_props->formatFeatures);
+    return ZerofgBridgeStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
 // Image helpers: bridge-owned RGB image, generated image.
 // ---------------------------------------------------------------------------
 
@@ -993,14 +1230,13 @@ static ZerofgBridgeStatus ensure_size(ZerofgBridge *b, uint32_t width, uint32_t 
 // query the buffer properties, import with a dedicated allocation, and
 // do NOT query image memory requirements on an unbound external AHB
 // image — use props.allocationSize and the first set bit of
-// props.memoryTypeBits. The format comes from the driver's
-// VkAndroidHardwareBufferFormatPropertiesANDROID (pNext of the
-// properties); if the driver reports UNDEFINED, fall back to the
-// format derived from the AHB format in ahb_format_info().
-// RISK: some Adreno drivers report a different Vulkan format for a
-// decoder AHB than the one in ahb_format_info() (e.g. a private YUV
-// format). If format.format is UNDEFINED or the plane view creation
-// fails, this returns kUnsupported and the decoder fails open.
+// props.memoryTypeBits. Format resolution, in order:
+//   1. Driver reports a 2-plane VkFormat -> plane views + yuv2rgb.comp.
+//   2. Driver reports UNDEFINED + externalFormat -> VkSamplerYcbcr-
+//      Conversion sampling + yuv2rgb_external.comp. This is the
+//      S25+ decoder case (vendor format 0x7FA30C06, confirmed in
+//      Ashton's 2026-12-20 session log: "driver format undefined").
+//   3. Gralloc-number table (ahb_format_info) as last resort.
 // ---------------------------------------------------------------------------
 
 static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
@@ -1022,29 +1258,67 @@ static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
         ZFG_LOGE("vkGetAndroidHardwareBufferPropertiesANDROID failed: %s", vk_result_string(r));
         return ZerofgBridgeStatus::kVulkanError;
     }
+    if (!b->import_props_logged) {
+        // Once per session: everything needed to diagnose the next
+        // unknown decoder format from the session log alone.
+        b->import_props_logged = true;
+        ZFG_LOGI("import_frame props: ahbFormat %d (0x%x) driverFormat %d "
+                 "externalFormat 0x%llx formatFeatures 0x%x model %d range %d "
+                 "xChromaOffset %d yChromaOffset %d allocSize %llu",
+                 (int)slot->ahb_format, (unsigned)slot->ahb_format,
+                 (int)format_props.format,
+                 (unsigned long long)format_props.externalFormat,
+                 (unsigned)format_props.formatFeatures,
+                 (int)format_props.suggestedYcbcrModel,
+                 (int)format_props.suggestedYcbcrRange,
+                 (int)format_props.suggestedXChromaOffset,
+                 (int)format_props.suggestedYChromaOffset,
+                 (unsigned long long)props.allocationSize);
+    }
     AHBFormatInfo fmt = {};
     VkFormat image_format = format_props.format;
+    bool external = false;
     if (image_format != VK_FORMAT_UNDEFINED) {
         if (!vk_format_info(image_format, &fmt)) {
-            ZFG_LOGE("import_frame: unsupported Vulkan format %d for AHB format %d", (int)image_format, (int)slot->ahb_format);
+            ZFG_LOGE("import_frame: unsupported Vulkan format %d for AHB format %d (0x%x), "
+                     "externalFormat 0x%llx formatFeatures 0x%x",
+                     (int)image_format, (int)slot->ahb_format, (unsigned)slot->ahb_format,
+                     (unsigned long long)format_props.externalFormat,
+                     (unsigned)format_props.formatFeatures);
             return ZerofgBridgeStatus::kUnsupported;
         }
+    } else if (format_props.externalFormat != 0) {
+        // No VkFormat, only an opaque external format: the vendor-
+        // private decoder buffer case (0x7FA30C06 on the S25+).
+        // Sample it through a VkSamplerYcbcrConversion; the GPU
+        // does YCbCr -> RGB in hardware (see ensure_external_pipeline).
+        external = true;
+        ZerofgBridgeStatus st = ensure_external_pipeline(b, &format_props);
+        if (st != ZerofgBridgeStatus::kOk) return st;
     } else if (!ahb_format_info(slot->ahb_format, &fmt)) {
-        ZFG_LOGE("import_frame: unsupported AHB format %d (driver format undefined)", (int)slot->ahb_format);
+        ZFG_LOGE("import_frame: unsupported AHB format %d (0x%x) (driver format undefined, "
+                 "externalFormat 0, formatFeatures 0x%x)",
+                 (int)slot->ahb_format, (unsigned)slot->ahb_format,
+                 (unsigned)format_props.formatFeatures);
         return ZerofgBridgeStatus::kUnsupported;
     } else {
         image_format = fmt.vk_format;
     }
-    slot->import_is_10bit = fmt.is_10bit;
+    slot->import_is_10bit = external ? false : fmt.is_10bit;
+    slot->import_is_external = external;
 
-    VkExternalMemoryImageCreateInfo external = {};
-    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkExternalMemoryImageCreateInfo external_memory = {};
+    external_memory.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    external_memory.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    VkExternalFormatANDROID external_format = {};
+    external_format.sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID;
+    external_format.externalFormat = format_props.externalFormat;
+    if (external) external_memory.pNext = &external_format;
     VkImageCreateInfo ici = {};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.pNext = &external;
+    ici.pNext = &external_memory;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = image_format;
+    ici.format = external ? VK_FORMAT_UNDEFINED : image_format;
     ici.extent = {slot->width, slot->height, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -1055,7 +1329,8 @@ static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     r = vkCreateImage(b->device, &ici, nullptr, &slot->imported_image);
     if (r != VK_SUCCESS) {
-        ZFG_LOGE("import vkCreateImage failed: %s", vk_result_string(r));
+        ZFG_LOGE("import vkCreateImage failed: %s (external %d format %d)",
+                 vk_result_string(r), external ? 1 : 0, (int)ici.format);
         return ZerofgBridgeStatus::kVulkanError;
     }
 
@@ -1083,6 +1358,29 @@ static ZerofgBridgeStatus import_frame(ZerofgBridge *b, ZerofgFrameSlot *slot) {
     if (r != VK_SUCCESS) {
         ZFG_LOGE("import vkBindImageMemory failed: %s", vk_result_string(r));
         return ZerofgBridgeStatus::kVulkanError;
+    }
+
+    if (external) {
+        // One converted view: format UNDEFINED, conversion attached.
+        // Stored in y_view; uv_view stays NULL on this path.
+        VkSamplerYcbcrConversionInfo view_conversion = {};
+        view_conversion.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
+        view_conversion.conversion = b->external_conversion;
+        VkImageViewCreateInfo vci = {};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.pNext = &view_conversion;
+        vci.image = slot->imported_image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_UNDEFINED;
+        vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vci.subresourceRange.levelCount = 1;
+        vci.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(b->device, &vci, nullptr, &slot->y_view);
+        if (r != VK_SUCCESS) {
+            ZFG_LOGE("external-format view failed: %s", vk_result_string(r));
+            return ZerofgBridgeStatus::kVulkanError;
+        }
+        return ZerofgBridgeStatus::kOk;
     }
 
     // Plane views: Y (plane 0) and interleaved UV (plane 1). These are
@@ -1124,6 +1422,33 @@ static ZerofgBridgeStatus record_convert(ZerofgBridge *b, ZerofgFrameSlot *slot,
         slot->rgb_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
+    if (slot->import_is_external) {
+        // External-format path: binding 0 is the converted view with
+        // the immutable conversion sampler (the sampler in the write
+        // is ignored for immutable bindings; set it anyway), binding
+        // 2 is the RGB storage image. No binding 1.
+        VkDescriptorImageInfo in_info = {};
+        in_info.sampler = b->external_sampler;
+        in_info.imageView = slot->y_view;
+        in_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo out_info = {};
+        out_info.imageView = slot->rgb_view;
+        out_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkWriteDescriptorSet writes[2] = {};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = slot->external_convert_set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &in_info;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = slot->external_convert_set;
+        writes[1].dstBinding = 2;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &out_info;
+        vkUpdateDescriptorSets(b->device, 2, writes, 0, nullptr);
+    } else {
     VkDescriptorImageInfo y_info = {};
     y_info.sampler = b->convert_sampler;
     y_info.imageView = slot->y_view;
@@ -1155,6 +1480,7 @@ static ZerofgBridgeStatus record_convert(ZerofgBridge *b, ZerofgFrameSlot *slot,
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[2].pImageInfo = &out_info;
     vkUpdateDescriptorSets(b->device, 3, writes, 0, nullptr);
+    }
 
     // Imported image: UNDEFINED -> SHADER_READ_ONLY. RGB image: its
     // tracked layout -> GENERAL (storage write).
@@ -1180,11 +1506,20 @@ static ZerofgBridgeStatus record_convert(ZerofgBridge *b, ZerofgFrameSlot *slot,
         pc.uv_center = 128.0f / 255.0f;
         pc.uv_range = 224.0f / 255.0f;
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline_layout,
-                            0, 1, &slot->convert_set, 0, nullptr);
-    vkCmdPushConstants(cmd, b->convert_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0, sizeof(pc), &pc);
+    if (slot->import_is_external) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->external_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                b->external_pipeline_layout,
+                                0, 1, &slot->external_convert_set, 0, nullptr);
+        vkCmdPushConstants(cmd, b->external_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(pc), &pc);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->convert_pipeline_layout,
+                                0, 1, &slot->convert_set, 0, nullptr);
+        vkCmdPushConstants(cmd, b->convert_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(pc), &pc);
+    }
     vkCmdDispatch(cmd, (slot->width + 15) / 16, (slot->height + 15) / 16, 1);
 
     // RGB image is now ready to be sampled by ZeroFG.
@@ -1448,6 +1783,22 @@ void zerofg_bridge_destroy(ZerofgBridge *bridge) {
         vkDestroyDescriptorSetLayout(b->device, b->convert_layout, nullptr);
     }
     if (b->convert_shader != VK_NULL_HANDLE) vkDestroyShaderModule(b->device, b->convert_shader, nullptr);
+    // External-format pipeline (may never have been built). Sampler
+    // before conversion: the sampler references the conversion.
+    if (b->external_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(b->device, b->external_pool, nullptr);
+    if (b->external_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(b->device, b->external_pipeline, nullptr);
+    if (b->external_pipeline_layout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(b->device, b->external_pipeline_layout, nullptr);
+    }
+    if (b->external_layout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(b->device, b->external_layout, nullptr);
+    }
+    if (b->external_shader != VK_NULL_HANDLE) vkDestroyShaderModule(b->device, b->external_shader, nullptr);
+    if (b->external_sampler != VK_NULL_HANDLE) vkDestroySampler(b->device, b->external_sampler, nullptr);
+    if (b->external_conversion != VK_NULL_HANDLE &&
+        b->vkDestroySamplerYcbcrConversion_) {
+        b->vkDestroySamplerYcbcrConversion_(b->device, b->external_conversion, nullptr);
+    }
     b->interpolator.reset();
     if (b->swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(b->device, b->swapchain, nullptr);
     for (int i = 0; i < 3; i++) {
@@ -1519,6 +1870,7 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
     slot->height = height;
     slot->ahb_format = ahb_format;
     slot->convert_set = bridge->convert_sets[slot_index];
+    slot->external_convert_set = bridge->external_convert_sets[slot_index];
     slot->in_use = true;
 
     ZerofgBridgeStatus st = import_frame(bridge, slot);

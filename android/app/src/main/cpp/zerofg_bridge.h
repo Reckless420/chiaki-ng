@@ -108,12 +108,15 @@ typedef struct ZerofgFrameSlot {
     uint32_t rgb_width;                // size the rgb_image was created at
     uint32_t rgb_height;
     VkDescriptorSet convert_set;       // Y + UV samplers + RGB storage image
+    VkDescriptorSet external_convert_set;  // external-format sampler + RGB storage image
     uint64_t sequence;                 // strictly increasing
     int64_t presentation_time_us;      // from AMediaCodecBufferInfo
     uint32_t width;
     uint32_t height;
     int32_t ahb_format;                // AHARDWAREBUFFER_FORMAT_* of the buffer
     bool import_is_10bit;              // resolved at import time (see import_frame)
+    bool import_is_external;           // imported via externalFormat + YCbCr conversion
+                                       // (y_view is the converted view, uv_view is NULL)
     bool in_use;
 } ZerofgFrameSlot;
 
@@ -155,9 +158,10 @@ bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge);
 // bridge (it releases it). `sequence` must be strictly increasing.
 // `width`/`height`/`ahb_format` are the decoded frame's real size and
 // AHARDWAREBUFFER_FORMAT_* (from AHardwareBuffer_describe, read by the
-// decoder on the first frame). Supported formats: NV12
-// (AHARDWAREBUFFER_FORMAT_YCbCr_420_888) and P010
-// (AHARDWAREBUFFER_FORMAT_YCbCr_P010); anything else fails open.
+// decoder on the first frame). Supported buffers: NV12 / P010 plane
+// formats, and vendor-private formats the driver exposes only as an
+// externalFormat (sampled via VkSamplerYcbcrConversion — the S25+
+// decoder's 0x7FA30C06 is this case); anything else fails open.
 // This function: imports the buffer, converts YUV->RGB, runs ZeroFG
 // Interpolate(prev, current, 0.5) when a pair is ready, and presents
 // the generated frame then the real frame, in order (R, S, R, S).

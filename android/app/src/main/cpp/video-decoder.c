@@ -362,9 +362,29 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		// does not exist in the NDK (Java only), which is what
 		// broke builds #17–#24. On failure, fall through to the
 		// stock path below (fail open at startup).
-		media_status_t rr = AImageReader_new((int32_t)decoder->target_width,
-			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
+		// Ask for GPU-sampled usage: the bridge imports these
+		// buffers into Vulkan as sampled images, which requires
+		// AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, and on some
+		// devices it also makes gralloc hand out a standard YUV
+		// format instead of a vendor-private one. (On the S25+ the
+		// decoder still produced vendor format 0x7FA30C06 with a
+		// plain reader; the bridge now samples that via external-
+		// format YCbCr conversion either way.) If the usage variant
+		// is rejected, fall back to the plain reader.
+		media_status_t rr = AImageReader_newWithUsage((int32_t)decoder->target_width,
+			(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888,
+			AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4,
 			&decoder->image_reader);
+		if(rr != AMEDIA_OK || !decoder->image_reader)
+		{
+			CHIAKI_LOGI(decoder->log, "AImageReader_newWithUsage(GPU_SAMPLED) failed (%d); retrying plain reader", (int)rr);
+			decoder->image_reader = NULL;
+			rr = AImageReader_new((int32_t)decoder->target_width,
+				(int32_t)decoder->target_height, AIMAGE_FORMAT_YUV_420_888, 4,
+				&decoder->image_reader);
+		}
+		else
+			CHIAKI_LOGI(decoder->log, "AImageReader created with GPU_SAMPLED usage");
 		if(rr != AMEDIA_OK || !decoder->image_reader)
 		{
 			CHIAKI_LOGI(decoder->log, "AImageReader creation failed (%d); falling back to stock path", (int)rr);
@@ -556,8 +576,10 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 						decoder->output_height = (int32_t)desc.height;
 						decoder->output_format = (int32_t)desc.format;
 						decoder->output_format_known = true;
-						CHIAKI_LOGI(decoder->log, "Frame-gen output format: %dx%d, AHardwareBuffer format %d",
-							decoder->output_width, decoder->output_height, decoder->output_format);
+						CHIAKI_LOGI(decoder->log, "Frame-gen output format: %dx%d, AHardwareBuffer format %d (0x%x), stride %u, usage 0x%llx",
+							decoder->output_width, decoder->output_height, decoder->output_format,
+							(unsigned)decoder->output_format, (unsigned)desc.stride,
+							(unsigned long long)desc.usage);
 					}
 					// The bridge takes ownership of its own
 					// reference; the image's reference dies with
