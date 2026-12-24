@@ -79,6 +79,13 @@
     <string name="preferences_log_verbose_summary">Warning: This logs a LOT! Don\'t enable for regular use.</string>
     <string name="preferences_frame_generation_enabled_title">Frame Generation (30 to 60fps)</string>
     <string name="preferences_frame_generation_enabled_summary">Turns 30fps games like GTA 6 into smooth 60fps on your phone. Experimental — may add a little lag, and turns itself off if it fails. Needs Android 8 or newer. Takes effect next time you connect.</string>
+    <string name="preferences_frame_generation_mode_title">Frame Generation Mode</string>
+    <string name="preferences_frame_generation_mode_title_adaptive">Adaptive</string>
+    <string name="preferences_frame_generation_mode_title_manual">Manual</string>
+    <string name="preferences_frame_generation_mode_summary_adaptive">Adaptive: skips invented frames on fast spins to cut ghosting. Takes effect next time you connect.</string>
+    <string name="preferences_frame_generation_mode_summary_manual">Manual: you pick the max fps with the slider below, from 1.5x to 2.0x. Takes effect next time you connect.</string>
+    <string name="preferences_frame_generation_multiplier_title">Manual Max FPS</string>
+    <string name="preferences_frame_generation_multiplier_summary">Up to %1$s — about %2$d fps from a 30fps stream. Only used in Manual mode. Takes effect next time you connect.</string>
     <string name="preferences_resolution_title_360p">360p</string>
     <string name="preferences_resolution_title_540p">540p</string>
     <string name="preferences_resolution_title_720p">720p</string>
@@ -117,6 +124,8 @@
     <string name="preferences_button_haptic_enabled_key">button_haptic_enabled</string>
     <string name="preferences_log_verbose_key">log_verbose</string>
     <string name="preferences_frame_generation_enabled_key">frame_generation_enabled</string>
+    <string name="preferences_frame_generation_mode_key">frame_generation_mode</string>
+    <string name="preferences_frame_generation_multiplier_key">frame_generation_multiplier_tenths</string>
     <string name="preferences_import_settings_key">import_settings</string>
     <string name="preferences_export_settings_key">export_settings</string>
     <string name="preferences_swap_cross_moon_key">swap_cross_moon</string>
