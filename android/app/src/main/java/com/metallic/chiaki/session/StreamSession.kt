@@ -18,7 +18,10 @@ data class StreamStateCreateError(val error: CreateError): StreamState()
 data class StreamStateQuit(val reason: QuitReason, val reasonString: String?): StreamState()
 data class StreamStateLoginPinRequest(val pinIncorrect: Boolean): StreamState()
 
-class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val frameGenerationEnabled: Boolean, val input: StreamInput)
+// frameGenerationMode is the bridge mode int (0 = Adaptive, 1 = Manual)
+// and frameGenerationMultiplierTenths the Manual cap in tenths
+// (15 = 1.5x .. 20 = 2.0x), both snapshotted at connect time.
+class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val frameGenerationEnabled: Boolean, val frameGenerationMode: Int, val frameGenerationMultiplierTenths: Int, val input: StreamInput)
 {
 	var session: Session? = null
 		private set
@@ -64,7 +67,7 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			// Frame generation must be set before the surface is
 			// attached: the decoder only reads it when the codec is
 			// created. Takes effect on this connect.
-			session.setFrameGeneration(frameGenerationEnabled)
+			session.setFrameGeneration(frameGenerationEnabled, frameGenerationMode, frameGenerationMultiplierTenths)
 			session.start()
 			val surface = surface
 			if(surface != null)
