@@ -51,6 +51,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.fpsKey -> preferences.fps.value
 		preferences.bitrateKey -> preferences.bitrate?.toString() ?: ""
 		preferences.codecKey -> preferences.codec.value
+		preferences.frameGenerationModeKey -> preferences.frameGenerationMode.value
 		else -> defValue
 	}
 
@@ -74,6 +75,26 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 				val codec = Preferences.Codec.values().firstOrNull { it.value == value } ?: return
 				preferences.codec = codec
 			}
+			preferences.frameGenerationModeKey ->
+			{
+				val mode = Preferences.FrameGenerationMode.values().firstOrNull { it.value == value } ?: return
+				preferences.frameGenerationMode = mode
+			}
+		}
+	}
+
+	// SeekBarPreference persists an Int, which lands here.
+	override fun getInt(key: String?, defValue: Int) = when(key)
+	{
+		preferences.frameGenerationMultiplierTenthsKey -> preferences.frameGenerationMultiplierTenths
+		else -> defValue
+	}
+
+	override fun putInt(key: String?, value: Int)
+	{
+		when(key)
+		{
+			preferences.frameGenerationMultiplierTenthsKey -> preferences.frameGenerationMultiplierTenths = value
 		}
 	}
 }
@@ -96,12 +117,49 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 		preferenceManager.preferenceDataStore = DataStore(preferences)
 		setPreferencesFromResource(R.xml.preferences, rootKey)
 
-		// Frame generation needs AMediaCodec_getOutputImage (API 26+).
-		// Hide the toggle on older Android; the native side refuses
-		// it too, but there is no point showing a switch that does
-		// nothing.
+		// Frame generation needs AImageReader/AHardwareBuffer (API 26+).
+		// Hide the toggle, mode and slider on older Android; the native
+		// side refuses it too, but there is no point showing controls
+		// that do nothing.
+		val frameGenerationModePreference = preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_frame_generation_mode_key))
+		val frameGenerationMultiplierPreference = preferenceScreen.findPreference<SeekBarPreference>(getString(R.string.preferences_frame_generation_multiplier_key))
 		if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+		{
 			preferenceScreen.findPreference<SwitchPreference>(getString(R.string.preferences_frame_generation_enabled_key))?.isVisible = false
+			frameGenerationModePreference?.isVisible = false
+			frameGenerationMultiplierPreference?.isVisible = false
+		}
+
+		frameGenerationModePreference?.let {
+			it.entryValues = Preferences.frameGenerationModeAll.map { mode -> mode.value }.toTypedArray()
+			it.entries = Preferences.frameGenerationModeAll.map { mode -> getString(mode.title) }.toTypedArray()
+			// Summary explains the picked mode in plain language;
+			// ListPreference notifies on change, so this re-reads.
+			it.summaryProvider = Preference.SummaryProvider<ListPreference> { pref ->
+				if(pref.value == Preferences.FrameGenerationMode.MANUAL.value)
+					getString(R.string.preferences_frame_generation_mode_summary_manual)
+				else
+					getString(R.string.preferences_frame_generation_mode_summary_adaptive)
+			}
+			// The slider only does anything in Manual mode.
+			it.setOnPreferenceChangeListener { _, newValue ->
+				frameGenerationMultiplierPreference?.isEnabled =
+					newValue == Preferences.FrameGenerationMode.MANUAL.value
+				true
+			}
+		}
+		frameGenerationMultiplierPreference?.let {
+			it.isEnabled = preferences.frameGenerationMode == Preferences.FrameGenerationMode.MANUAL
+			// Value is tenths (16 = 1.6x); show it as a multiplier and
+			// the fps it means for a 30fps stream (16 -> 48fps). The
+			// preference notifies on change (updatesContinuously), so
+			// this follows the slider while dragging.
+			it.summaryProvider = Preference.SummaryProvider<SeekBarPreference> { pref ->
+				val tenths = pref.value
+				getString(R.string.preferences_frame_generation_multiplier_summary,
+					"${tenths / 10}.${tenths % 10}x", tenths * 3)
+			}
+		}
 
 		preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_resolution_key))?.let {
 			it.entryValues = Preferences.resolutionAll.map { res -> res.value }.toTypedArray()
