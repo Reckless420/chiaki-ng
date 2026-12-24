@@ -25,14 +25,17 @@
 //   Surface path ("fail open").
 //
 // What it is NOT:
-//   - It does not use ZeroFG's Independent Presenter. It has a simple
-//     pacer (present S, hold R half a frame interval for even display
-//     time, one vkQueuePresentKHR per output, async submission). The
-//     Presenter is the later, better replacement (see
-//     IMPLEMENTATION-PLAN.md Step 4.6).
+//   - It does not use ZeroFG's Independent Presenter. It has an
+//     output-deadline scheduler (one deadline per output frame,
+//     step = input interval / multiplier, one vkQueuePresentKHR per
+//     output, async submission) and presents MAILBOX +
+//     VK_GOOGLE_display_timing desiredPresentTime when the driver
+//     offers it, FIFO otherwise. The Presenter is the later, better
+//     replacement (see IMPLEMENTATION-PLAN.md Step 4.6).
 //   - It does not set GPU priority. Add that after the first working
 //     build, if generated frames arrive in clumps under GPU load.
-//   - It is x2 only. x3/x4 need more frame contexts and more GPU time.
+//   - Multiplier is 1.5x-2.0x (Manual) or x2-with-motion-skip
+//     (Adaptive). x3/x4 need more frame contexts and more GPU time.
 //
 // Build notes:
 //   - C++20 for the .cc (ZeroFG declares cxx_std_20 PUBLIC in its
@@ -62,13 +65,38 @@ extern "C" {
 #endif
 
 // ---------------------------------------------------------------------------
-// Config — what the Settings toggle controls. x2 only in this pass.
+// Config — what the Settings toggle controls.
 // ---------------------------------------------------------------------------
+
+// Frame-generation mode (Settings tabs). Plain enum (not enum class)
+// so this header still compiles as C from video-decoder.c.
+//   kZerofgModeAdaptive: generate x2, but skip generation (present
+//     the real frame immediately, lowest latency) while measured
+//     inter-frame motion is high — fast spins are where generated
+//     frames ghost worst, so showing real frames only there trades
+//     smoothness for a clean picture exactly when it matters.
+//   kZerofgModeManual: generate at a fixed fractional multiplier
+//     (multiplier_tenths / 10, 1.5x-2.0x) via a credit accumulator;
+//     fewer generated frames = less ghosting + less added latency,
+//     at a lower output rate.
+typedef enum ZerofgFrameGenMode {
+    kZerofgModeAdaptive = 0,
+    kZerofgModeManual = 1,
+} ZerofgFrameGenMode;
 
 typedef struct ZerofgBridgeConfig {
     bool enabled;                // Settings toggle; off = stock path, bridge never created
-    float phase;                 // x2 midpoint (0.5f). Do not change in this pass.
-    uint32_t frame_context_count;  // 3 (2 in flight + 1 spare, x2)
+    float phase;                 // Legacy x2 midpoint (0.5f). Kept for
+                                 // compatibility; the bridge now derives
+                                 // the Interpolate phase from the mode /
+                                 // multiplier (phase = 1 / multiplier,
+                                 // so x2 = 0.5, 1.5x = 0.667).
+    uint32_t frame_context_count;  // 3 (2 in flight + 1 spare)
+    int mode;                    // ZerofgFrameGenMode; anything != Manual = Adaptive
+    uint32_t multiplier_tenths;  // Manual multiplier x10: 15-20 (1.5x-2.0x).
+                                 // Clamped in the bridge; 0 means 20 (2.0x).
+                                 // Ignored in Adaptive (always 2.0x when
+                                 // generating).
     // Optional session-log sink: every bridge log line (info + error,
     // with step and error code) is forwarded here in addition to
     // logcat, so a failure reason lands in Chiaki's session log file

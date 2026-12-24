@@ -56,6 +56,8 @@ typedef struct android_chiaki_video_decoder_t
 	AImageReader *image_reader;
 #endif
 	bool frame_gen_enabled; // Settings toggle, applied before the codec is created
+	int frame_gen_mode; // Bridge mode: 0 = Adaptive, 1 = Manual (Settings, snapshot at connect)
+	int frame_gen_multiplier_tenths; // Manual cap in tenths, 15 (1.5x) .. 20 (2.0x)
 	bool frame_gen_failed; // set by set_surface when a surface change fails; the output thread restarts in stock mode
 	int32_t output_width; // real decoded size (may differ from target_width)
 	int32_t output_height;
@@ -69,10 +71,12 @@ typedef struct android_chiaki_video_decoder_t
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
 void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder);
 void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface);
-// Frame generation toggle. Only takes effect before the codec is created
+// Frame generation settings. Only take effect before the codec is created
 // (StreamSession calls it before setSurface); mid-stream changes are
 // logged and take effect on the next connect. Refused below API 26.
-void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder *decoder, bool enabled);
+// mode: 0 = Adaptive, 1 = Manual (anything else becomes Adaptive).
+// multiplier_tenths: Manual cap in tenths, clamped to 15..20.
+void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder *decoder, bool enabled, int mode, int multiplier_tenths);
 bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 
 #endif

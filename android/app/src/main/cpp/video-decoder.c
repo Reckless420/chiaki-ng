@@ -45,6 +45,8 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	decoder->need_idr = false;
 	decoder->decoder_started_once = false;
 	decoder->frame_gen_enabled = false;
+	decoder->frame_gen_mode = 0; // Adaptive
+	decoder->frame_gen_multiplier_tenths = 20; // 2.0x (memset left 0, out of range)
 	decoder->frame_gen_failed = false;
 #ifdef CHIAKI_ZEROFG_ENABLED
 	decoder->bridge = NULL;
@@ -260,15 +262,23 @@ static void android_chiaki_video_decoder_fail_open(AndroidChiakiVideoDecoder *de
 }
 #endif
 
-void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder *decoder, bool enabled)
+void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder *decoder, bool enabled, int mode, int multiplier_tenths)
 {
+	// Clamp here as well as in Kotlin: the bridge only ever sees
+	// mode 0/1 and a multiplier in 15..20, whatever the caller sent.
+	if(mode != 1)
+		mode = 0;
+	if(multiplier_tenths < 15)
+		multiplier_tenths = 15;
+	else if(multiplier_tenths > 20)
+		multiplier_tenths = 20;
 	chiaki_mutex_lock(&decoder->codec_mutex);
 	if(decoder->codec)
 	{
-		// Decoder already running: the toggle takes effect on the
+		// Decoder already running: the settings take effect on the
 		// next connect. (StreamSession calls this before setSurface,
 		// so in practice the codec is NULL here.)
-		CHIAKI_LOGI(decoder->log, "Frame generation toggle changed mid-stream; takes effect on next connect");
+		CHIAKI_LOGI(decoder->log, "Frame generation settings changed mid-stream; takes effect on next connect");
 	}
 	else
 	{
@@ -283,6 +293,8 @@ void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder
 		}
 #endif
 		decoder->frame_gen_enabled = enabled;
+		decoder->frame_gen_mode = mode;
+		decoder->frame_gen_multiplier_tenths = multiplier_tenths;
 	}
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 }
@@ -498,6 +510,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		// stock path below (fail open at startup).
 		ZerofgBridgeConfig bridge_config = { 0 };
 		bridge_config.enabled = true;
+		bridge_config.mode = decoder->frame_gen_mode;
+		bridge_config.multiplier_tenths = (uint32_t)decoder->frame_gen_multiplier_tenths;
 		bridge_config.phase = 0.5f;
 		bridge_config.frame_context_count = 3;
 		bridge_config.log_fn = bridge_log_sink;

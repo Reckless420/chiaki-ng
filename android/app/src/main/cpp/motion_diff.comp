@@ -1,0 +1,64 @@
+// motion_diff.comp — inter-frame motion estimate for Adaptive mode.
+//
+// Purpose: Adaptive frame generation skips generation while motion
+// is high (fast camera spins are where generated frames ghost
+// worst) and presents real frames immediately instead. This shader
+// measures how much the picture changed between the previous and
+// current real frames so the bridge can make that call.
+//
+// How it works:
+//   - A fixed 128x72 sampling grid (9,216 samples, independent of
+//     stream resolution) reads prev (binding 0) and cur (binding 1)
+//     RGB images with texelFetch at grid-mapped texel coordinates.
+//   - Each sample contributes its mean absolute per-channel
+//     difference, (|dr| + |dg| + |db|) / 3 in [0,1], scaled by
+//     65535 and atomicAdd-ed into a single uint in the SSBO
+//     (binding 2). Fixed-point atomics keep the sum exact and
+//     order-independent; 9,216 x 65,535 fits easily in uint32.
+//   - The bridge clears the SSBO before dispatch, reads it back one
+//     frame later, and divides by 65535 x 9,216 to get the
+//     mean-abs-diff in [0,1] that the hysteresis thresholds
+//     (enter-skip > 0.08, exit < 0.05) apply to.
+//
+// Cost: ~9k texel fetches + atomics per frame, negligible next to
+// convert + Interpolate. Recorded in the same submission, after
+// convert and before/instead of Interpolate.
+//
+// Build: compiled at build time by ZeroFG's
+// tools/compile_vulkan13_shader.py into motion_diff_spirv.h with
+// symbol `chiaki_motion_diff_spv` — see android/app/CMakeLists.txt.
+// If pipeline creation fails on the phone, Adaptive degrades to
+// always-generate; it never fails the bridge open.
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D prev_tex;
+layout(binding = 1) uniform sampler2D cur_tex;
+layout(binding = 2, std430) buffer MotionSum {
+    uint sum;
+} motion;
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint grid_x;
+    uint grid_y;
+} pc;
+
+void main() {
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= pc.grid_x || g.y >= pc.grid_y) return;
+
+    // Centre of this grid cell, mapped into texel coordinates.
+    ivec2 px = ivec2((float(g.x) + 0.5) * float(pc.width) / float(pc.grid_x),
+                     (float(g.y) + 0.5) * float(pc.height) / float(pc.grid_y));
+    px = clamp(px, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+
+    vec3 prev_rgb = texelFetch(prev_tex, px, 0).rgb;
+    vec3 cur_rgb = texelFetch(cur_tex, px, 0).rgb;
+    vec3 d = abs(cur_rgb - prev_rgb);
+    float mean_abs = (d.r + d.g + d.b) / 3.0;
+    atomicAdd(motion.sum, uint(mean_abs * 65535.0));
+}
