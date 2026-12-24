@@ -49,6 +49,29 @@
             app:summary="@string/preferences_frame_generation_enabled_summary"
             app:icon="@drawable/ic_motion" />
 
+        <!-- Entries/entryValues and the summary are set in
+             SettingsFragment, like Resolution/FPS/Codec. -->
+        <ListPreference
+            app:key="@string/preferences_frame_generation_mode_key"
+            app:title="@string/preferences_frame_generation_mode_title"
+            app:defaultValue="adaptive"
+            app:icon="@drawable/ic_motion" />
+
+        <!-- Value is the multiplier in tenths (15 = 1.5x .. 20 = 2.0x),
+             so the raw seek-bar value is hidden and SettingsFragment
+             shows a formatted summary instead. updatesContinuously so
+             that summary follows the slider while dragging. -->
+        <SeekBarPreference
+            app:key="@string/preferences_frame_generation_multiplier_key"
+            app:title="@string/preferences_frame_generation_multiplier_title"
+            app:min="15"
+            android:max="20"
+            app:seekBarIncrement="1"
+            app:showSeekBarValue="false"
+            app:updatesContinuously="true"
+            app:defaultValue="20"
+            app:icon="@drawable/ic_fps" />
+
         <Preference
             app:key="logs"
             app:summary="@string/preferences_logs_summary"
