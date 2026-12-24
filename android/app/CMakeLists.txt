@@ -51,10 +51,12 @@ if(CHIAKI_ZEROFG)
 	find_program(CHIAKI_SPIRV_OPT spirv-opt REQUIRED)
 	set(CHIAKI_YUV2RGB_SPIRV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb_spirv.h")
 	set(CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/yuv2rgb_external_spirv.h")
-	# Compile one bridge compute shader into a SPIR-V header. Two
-	# shaders: yuv2rgb.comp (two-plane NV12/P010) and
+	set(CHIAKI_MOTION_DIFF_SPIRV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/motion_diff_spirv.h")
+	# Compile one bridge compute shader into a SPIR-V header. Three
+	# shaders: yuv2rgb.comp (two-plane NV12/P010),
 	# yuv2rgb_external.comp (external-format YCbCr conversion, for
-	# vendor-private decoder buffers with no VkFormat).
+	# vendor-private decoder buffers with no VkFormat), and
+	# motion_diff.comp (Adaptive mode's inter-frame motion estimate).
 	function(chiaki_compile_bridge_shader SHADER_NAME HEADER_FILE SYMBOL)
 		if(EXISTS "${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py")
 			add_custom_command(
@@ -66,7 +68,7 @@ if(CHIAKI_ZEROFG)
 					"${HEADER_FILE}" "${SYMBOL}"
 				DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
 					"${zerofg_SOURCE_DIR}/tools/compile_vulkan13_shader.py"
-				COMMENT "Compiling Chiaki YUV->RGB shader (${SHADER_NAME}.comp)"
+				COMMENT "Compiling Chiaki bridge shader (${SHADER_NAME}.comp)"
 				VERBATIM)
 		else()
 			# ZeroFG's shader script moved or was removed upstream: do
@@ -86,12 +88,13 @@ if(CHIAKI_ZEROFG)
 					"${CMAKE_CURRENT_BINARY_DIR}/generated/${SHADER_NAME}.spv"
 					"${HEADER_FILE}" "${SYMBOL}"
 				DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/${SHADER_NAME}.comp"
-				COMMENT "Compiling Chiaki YUV->RGB shader (${SHADER_NAME}.comp, inline fallback)"
+				COMMENT "Compiling Chiaki bridge shader (${SHADER_NAME}.comp, inline fallback)"
 				VERBATIM)
 		endif()
 	endfunction()
 	chiaki_compile_bridge_shader(yuv2rgb "${CHIAKI_YUV2RGB_SPIRV_HEADER}" chiaki_yuv2rgb_spv)
 	chiaki_compile_bridge_shader(yuv2rgb_external "${CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER}" chiaki_yuv2rgb_external_spv)
+	chiaki_compile_bridge_shader(motion_diff "${CHIAKI_MOTION_DIFF_SPIRV_HEADER}" chiaki_motion_diff_spv)
 endif()
 
 add_library(chiaki-jni SHARED
@@ -110,7 +113,8 @@ if(CHIAKI_ZEROFG)
 		src/main/cpp/zerofg_bridge.h
 		src/main/cpp/zerofg_bridge.cc
 		"${CHIAKI_YUV2RGB_SPIRV_HEADER}"
-		"${CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER}")
+		"${CHIAKI_YUV2RGB_EXTERNAL_SPIRV_HEADER}"
+		"${CHIAKI_MOTION_DIFF_SPIRV_HEADER}")
 	target_compile_definitions(chiaki-jni PRIVATE CHIAKI_ZEROFG_ENABLED)
 	target_include_directories(chiaki-jni PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 	target_link_libraries(chiaki-jni zerofg::zerofg)
