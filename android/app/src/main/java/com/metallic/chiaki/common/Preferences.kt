@@ -39,6 +39,14 @@ class Preferences(context: Context)
 		CODEC_H265("h265", R.string.preferences_codec_title_h265, com.metallic.chiaki.lib.Codec.CODEC_H265)
 	}
 
+	// nativeValue is the mode int handed to the ZeroFG bridge
+	// (0 = Adaptive, 1 = Manual); value is what's persisted.
+	enum class FrameGenerationMode(val nativeValue: Int, val value: String, @StringRes val title: Int)
+	{
+		ADAPTIVE(0, "adaptive", R.string.preferences_frame_generation_mode_title_adaptive),
+		MANUAL(1, "manual", R.string.preferences_frame_generation_mode_title_manual)
+	}
+
 	companion object
 	{
 		val resolutionDefault = Resolution.RES_720P
@@ -47,6 +55,14 @@ class Preferences(context: Context)
 		val fpsAll = FPS.values()
 		val codecDefault = Codec.CODEC_H265
 		val codecAll = Codec.values()
+		// Adaptive is the default because it targets the ghosting seen
+		// on fast spins; Manual (a fixed fps cap) is opt-in.
+		val frameGenerationModeDefault = FrameGenerationMode.ADAPTIVE
+		val frameGenerationModeAll = FrameGenerationMode.values()
+		// Manual multiplier in tenths: 15 = 1.5x .. 20 = 2.0x.
+		const val frameGenerationMultiplierTenthsMin = 15
+		const val frameGenerationMultiplierTenthsMax = 20
+		const val frameGenerationMultiplierTenthsDefault = 20
 	}
 
 	private val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
@@ -105,6 +121,20 @@ class Preferences(context: Context)
 	var frameGenerationEnabled
 		get() = sharedPreferences.getBoolean(frameGenerationEnabledKey, false)
 		set(value) { sharedPreferences.edit().putBoolean(frameGenerationEnabledKey, value).apply() }
+
+	val frameGenerationModeKey get() = resources.getString(R.string.preferences_frame_generation_mode_key)
+	var frameGenerationMode
+		get() = sharedPreferences.getString(frameGenerationModeKey, frameGenerationModeDefault.value)?.let { value ->
+			FrameGenerationMode.values().firstOrNull { it.value == value }
+		} ?: frameGenerationModeDefault
+		set(value) { sharedPreferences.edit().putString(frameGenerationModeKey, value.value).apply() }
+
+	val frameGenerationMultiplierTenthsKey get() = resources.getString(R.string.preferences_frame_generation_multiplier_key)
+	var frameGenerationMultiplierTenths
+		get() = sharedPreferences.getInt(frameGenerationMultiplierTenthsKey, frameGenerationMultiplierTenthsDefault)
+			.coerceIn(frameGenerationMultiplierTenthsMin, frameGenerationMultiplierTenthsMax)
+		set(value) { sharedPreferences.edit().putInt(frameGenerationMultiplierTenthsKey,
+			value.coerceIn(frameGenerationMultiplierTenthsMin, frameGenerationMultiplierTenthsMax)).apply() }
 
 	val swapCrossMoonKey get() = resources.getString(R.string.preferences_swap_cross_moon_key)
 	var swapCrossMoon
