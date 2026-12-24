@@ -91,7 +91,7 @@ private class ChiakiNative
 		@JvmStatic external fun sessionStop(ptr: Long): Int
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
-		@JvmStatic external fun sessionSetFrameGeneration(ptr: Long, enabled: Boolean)
+		@JvmStatic external fun sessionSetFrameGeneration(ptr: Long, enabled: Boolean, mode: Int, multiplierTenths: Int)
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
@@ -383,12 +383,14 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 		ChiakiNative.sessionSetSurface(nativePtr, surface)
 	}
 
-	// Frame generation toggle. Must be called before setSurface (the
-	// decoder only reads it when the codec is created); StreamSession
+	// Frame generation settings. Must be called before setSurface (the
+	// decoder only reads them when the codec is created); StreamSession
 	// calls it in resume() before the surface is attached.
-	fun setFrameGeneration(enabled: Boolean)
+	// mode: 0 = Adaptive, 1 = Manual. multiplierTenths: Manual cap in
+	// tenths, 15 (1.5x) .. 20 (2.0x).
+	fun setFrameGeneration(enabled: Boolean, mode: Int, multiplierTenths: Int)
 	{
-		ChiakiNative.sessionSetFrameGeneration(nativePtr, enabled)
+		ChiakiNative.sessionSetFrameGeneration(nativePtr, enabled, mode, multiplierTenths)
 	}
 
 	fun setControllerState(controllerState: ControllerState)
