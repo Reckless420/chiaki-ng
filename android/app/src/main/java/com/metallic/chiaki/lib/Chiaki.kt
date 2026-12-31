@@ -92,6 +92,8 @@ private class ChiakiNative
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
 		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
 		@JvmStatic external fun sessionSetFrameGeneration(ptr: Long, enabled: Boolean, mode: Int, multiplierTenths: Int)
+		@JvmStatic external fun sessionSetVideoOptions(ptr: Long, lowLatency: Boolean, pictureOrder: Boolean, displayMode: Int, overscanPercent: Int)
+		@JvmStatic external fun sessionGetVideoStats(ptr: Long): DoubleArray
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
@@ -391,6 +393,38 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 	fun setFrameGeneration(enabled: Boolean, mode: Int, multiplierTenths: Int)
 	{
 		ChiakiNative.sessionSetFrameGeneration(nativePtr, enabled, mode, multiplierTenths)
+	}
+
+	// Decoder/display options. StreamSession calls this in resume()
+	// before setSurface, alongside setFrameGeneration: lowLatency and
+	// pictureOrder are read when the decoder is created, so they take
+	// effect on that connect. displayMode/overscanPercent may also be
+	// re-sent live when the in-stream display toggle changes (the
+	// native bridge owns aspect + overscan while frame generation is
+	// on). displayMode: 0 = Fit, 1 = Zoom, 2 = Stretch, 3 = Compact.
+	// overscanPercent: 80..130, 100 = normal size.
+	fun setVideoOptions(lowLatency: Boolean, pictureOrder: Boolean, displayMode: Int, overscanPercent: Int)
+	{
+		if(nativePtr == 0L)
+			return
+		ChiakiNative.sessionSetVideoOptions(nativePtr, lowLatency, pictureOrder, displayMode, overscanPercent)
+	}
+
+	// Video stats snapshot for the stats HUD, or null when there is no
+	// live native session. DoubleArray(16):
+	// [0] width, [1] height, [2] codec (0 = H264, 1 = H265, -1 =
+	// unknown), [3] framesReceived, [4] framesDecoded, [5] framesLost,
+	// [6] framesRecovered, [7] bytesReceived,
+	// [8] arrivalPresentMs (-1 = unknown), [9] presentFps (-1 =
+	// unknown), [10] adaptiveSkipPercent (-1 = unknown),
+	// [11] motion (-1 = unknown), [12] decoderTier (2/1/0, -1 =
+	// unknown), [13] frameGenActive (0/1), [14] generated,
+	// [15] presented. Counters are cumulative for the session.
+	fun videoStats(): DoubleArray?
+	{
+		if(nativePtr == 0L)
+			return null
+		return ChiakiNative.sessionGetVideoStats(nativePtr)
 	}
 
 	fun setControllerState(controllerState: ControllerState)
