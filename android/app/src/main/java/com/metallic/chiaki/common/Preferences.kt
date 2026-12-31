@@ -47,6 +47,19 @@ class Preferences(context: Context)
 		MANUAL(1, "manual", R.string.preferences_frame_generation_mode_title_manual)
 	}
 
+	// nativeValue is the display-mode int handed to the native side
+	// (0 = Fit, 1 = Zoom, 2 = Stretch, 3 = Compact); value is what's
+	// persisted. Compact is Fit scaled to 85% (see
+	// AspectRatioFrameLayout); the idea of a persisted display mode
+	// plus a fine overscan percent follows Kagami-4X (AGPL).
+	enum class DisplayMode(val nativeValue: Int, val value: String, @StringRes val title: Int)
+	{
+		FIT(0, "fit", R.string.preferences_display_mode_title_fit),
+		ZOOM(1, "zoom", R.string.preferences_display_mode_title_zoom),
+		STRETCH(2, "stretch", R.string.preferences_display_mode_title_stretch),
+		COMPACT(3, "compact", R.string.preferences_display_mode_title_compact)
+	}
+
 	companion object
 	{
 		val resolutionDefault = Resolution.RES_720P
@@ -63,6 +76,13 @@ class Preferences(context: Context)
 		const val frameGenerationMultiplierTenthsMin = 15
 		const val frameGenerationMultiplierTenthsMax = 20
 		const val frameGenerationMultiplierTenthsDefault = 20
+		val displayModeDefault = DisplayMode.FIT
+		val displayModeAll = DisplayMode.values()
+		// Overscan / fine zoom in percent: 100 = normal size,
+		// below shrinks with borders, above crops the edges.
+		const val displayOverscanPercentMin = 80
+		const val displayOverscanPercentMax = 130
+		const val displayOverscanPercentDefault = 100
 	}
 
 	private val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
@@ -170,6 +190,42 @@ class Preferences(context: Context)
 			Codec.values().firstOrNull { it.value == value }
 		}  ?: codecDefault
 		set(value) { sharedPreferences.edit().putString(codecKey, value.value).apply() }
+
+	// Low-latency decoder (native video option). Default on: it only
+	// asks the decoder not to queue frames, which is what a stream
+	// wants. Snapshotted at connect; takes effect next connect.
+	val lowLatencyDecoderEnabledKey get() = resources.getString(R.string.preferences_low_latency_decoder_enabled_key)
+	var lowLatencyDecoderEnabled
+		get() = sharedPreferences.getBoolean(lowLatencyDecoderEnabledKey, true)
+		set(value) { sharedPreferences.edit().putBoolean(lowLatencyDecoderEnabledKey, value).apply() }
+
+	// Decoder picture-order output (native video option). Default
+	// off: only some decoders/streams need it. Snapshotted at
+	// connect; takes effect next connect.
+	val decoderPictureOrderEnabledKey get() = resources.getString(R.string.preferences_decoder_picture_order_enabled_key)
+	var decoderPictureOrderEnabled
+		get() = sharedPreferences.getBoolean(decoderPictureOrderEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(decoderPictureOrderEnabledKey, value).apply() }
+
+	val displayModeKey get() = resources.getString(R.string.preferences_display_mode_key)
+	var displayMode
+		get() = sharedPreferences.getString(displayModeKey, displayModeDefault.value)?.let { value ->
+			DisplayMode.values().firstOrNull { it.value == value }
+		} ?: displayModeDefault
+		set(value) { sharedPreferences.edit().putString(displayModeKey, value.value).apply() }
+
+	val displayOverscanPercentKey get() = resources.getString(R.string.preferences_display_overscan_percent_key)
+	var displayOverscanPercent
+		get() = sharedPreferences.getInt(displayOverscanPercentKey, displayOverscanPercentDefault)
+			.coerceIn(displayOverscanPercentMin, displayOverscanPercentMax)
+		set(value) { sharedPreferences.edit().putInt(displayOverscanPercentKey,
+			value.coerceIn(displayOverscanPercentMin, displayOverscanPercentMax)).apply() }
+
+	// In-stream stats overlay (fps/bitrate/latency). Default off.
+	val statsHudEnabledKey get() = resources.getString(R.string.preferences_stats_hud_enabled_key)
+	var statsHudEnabled
+		get() = sharedPreferences.getBoolean(statsHudEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(statsHudEnabledKey, value).apply() }
 
 	private val videoProfileDefaultBitrate get() = ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec)
 	val videoProfile get() = videoProfileDefaultBitrate.let {

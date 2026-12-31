@@ -2,28 +2,18 @@
 
 package com.metallic.chiaki.common
 
-import android.app.Activity
-import android.content.ClipData
-import android.content.Intent
-import android.net.Uri
-import android.util.Base64
-import android.util.Log
-import androidx.core.content.FileProvider
 import androidx.room.*
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.metallic.chiaki.R
 import com.metallic.chiaki.lib.Target
-import com.squareup.moshi.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okio.Buffer
-import okio.buffer
-import okio.source
-import java.io.File
-import java.io.IOException
+import com.squareup.moshi.Json
+import com.squareup.moshi.JsonClass
+
+// Host serialization types, retained only because AppDatabase exposes
+// ImportDao (Room generates code against it) and SerializedSettings is
+// its parameter type. The old UI export/import that wrote these types
+// -- including the secret Remote Play keys -- to a shareable JSON file
+// has been removed; settings backup is now settings-only, see
+// SettingsBackup.kt. Nothing in the UI offers host export any more,
+// and old-format files are rejected on import.
 
 @JsonClass(generateAdapter = true)
 class SerializedRegisteredHost(
@@ -63,168 +53,6 @@ data class SerializedSettings(
 	@Json(name = "registered_hosts") val registeredHosts: List<SerializedRegisteredHost>,
 	@Json(name = "manual_hosts") val manualHosts: List<SerializedManualHost>
 )
-{
-	companion object
-	{
-		suspend fun fromDatabase(db: AppDatabase): SerializedSettings
-		{
-			val registeredHosts = db.registeredHostDao().getAll().first()
-			val manualHosts = db.manualHostDao().getAll().first()
-			return SerializedSettings(
-				registeredHosts.map { SerializedRegisteredHost(it) },
-				manualHosts.map { manualHost ->
-					SerializedManualHost(
-						manualHost.host,
-						manualHost.registeredHost?.let { registeredHostId ->
-							registeredHosts.firstOrNull { it.id == registeredHostId }
-						}?.serverMac
-					)
-				}
-			)
-		}
-	}
-}
-
-private class ByteArrayJsonAdapter
-{
-	@ToJson fun toJson(byteArray: ByteArray) = Base64.encodeToString(byteArray, Base64.NO_WRAP)
-	@FromJson fun fromJson(string: String) = Base64.decode(string, Base64.DEFAULT)
-}
-
-private fun moshi() =
-	Moshi.Builder()
-	.add(MacAddressJsonAdapter())
-	.add(ByteArrayJsonAdapter())
-	.build()
-
-private fun Moshi.serializedSettingsAdapter() =
-	adapter(SerializedSettings::class.java)
-	.serializeNulls()
-
-private const val KEY_FORMAT = "format"
-private const val FORMAT = "chiaki-settings"
-private const val KEY_VERSION = "version"
-private const val VERSION = 2
-private const val KEY_SETTINGS = "settings"
-
-suspend fun exportAllSettings(db: AppDatabase): String = withContext(Dispatchers.IO) {
-	val settings = SerializedSettings.fromDatabase(db)
-	val buffer = Buffer()
-	val writer = JsonWriter.of(buffer)
-	val adapter = moshi().serializedSettingsAdapter()
-	writer.indent = "  "
-	writer.
-		beginObject()
-		.name(KEY_FORMAT).value(FORMAT)
-		.name(KEY_VERSION).value(VERSION)
-	writer.name(KEY_SETTINGS)
-	adapter.toJson(writer, settings)
-	writer.endObject()
-	buffer.readUtf8()
-}
-
-fun exportAndShareAllSettings(activity: Activity, scope: CoroutineScope)
-{
-	val db = getDatabase(activity)
-	val dir = File(activity.cacheDir, "export_settings")
-	dir.mkdirs()
-	val file = File(dir, "chiaki-settings.json")
-	scope.launch {
-		val json = exportAllSettings(db)
-		withContext(Dispatchers.IO) {
-			file.writeText(json, Charsets.UTF_8)
-		}
-		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority, file)
-		Intent(Intent.ACTION_SEND).also {
-			it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-			it.type = "application/json"
-			it.putExtra(Intent.EXTRA_STREAM, uri)
-			it.clipData = ClipData.newRawUri("", uri)
-			activity.startActivity(Intent.createChooser(it, activity.getString(R.string.action_share_log)))
-		}
-	}
-}
-
-fun importSettingsFromUri(activity: Activity, uri: Uri, scope: CoroutineScope)
-{
-	fun loadFail(msg: String)
-	{
-		MaterialAlertDialogBuilder(activity)
-			.setMessage(activity.getString(R.string.alert_message_import_failed, msg))
-			.setPositiveButton(R.string.action_import_failed_ack) { _, _ -> }
-			.create()
-			.show()
-	}
-
-	try
-	{
-		val inputStream = activity.contentResolver.openInputStream(uri) ?: throw IOException()
-		val buffer = inputStream.source().buffer()
-		val reader = JsonReader.of(buffer)
-		val adapter = moshi().serializedSettingsAdapter()
-
-		var format: String? = null
-		var version: Int? = null
-		var settingsValue: Any? = null
-
-		reader.beginObject()
-		while(reader.hasNext())
-		{
-			when(reader.nextName())
-			{
-				KEY_FORMAT -> format = reader.nextString()
-				KEY_VERSION -> version = reader.nextInt()
-				KEY_SETTINGS -> settingsValue = reader.readJsonValue()
-			}
-		}
-		reader.endObject()
-
-		if(format == null || version == null || settingsValue == null)
-			throw IOException("Missing format, version or settings from JSON")
-		if(format != FORMAT)
-			throw IOException("Value of format is invalid")
-		if(version != VERSION) // Add migrations here when necessary
-			throw IOException("Value of version is invalid")
-
-		val settings = adapter.fromJsonValue(settingsValue) ?: throw JsonDataException("Failed to parse Settings JSON")
-		Log.i("SerializedSettings", "would import: $settings")
-
-		MaterialAlertDialogBuilder(activity)
-			.setMessage(activity.getString(R.string.alert_message_import,
-				settings.registeredHosts.let {
-					if(it.isEmpty())
-						"-"
-					else
-						it.joinToString(separator = "") { host -> "\n - ${host.serverNickname ?: "?"} / ${host.serverMac}" }
-				},
-				settings.manualHosts.let {
-					if(it.isEmpty())
-						"-"
-					else
-						it.joinToString(separator = "") { host -> "\n - ${host.host} / ${host.serverMac ?: "unregistered"}" }
-				}
-			))
-			.setTitle(R.string.alert_title_import)
-			.setNegativeButton(R.string.action_import_cancel) { _, _ ->  }
-			.setPositiveButton(R.string.action_import_import) { _, _ ->
-				scope.launch(Dispatchers.IO) {
-					getDatabase(activity).importDao().import(settings)
-				}
-			}
-			.create()
-			.show()
-	}
-	catch(e: IOException)
-	{
-		e.printStackTrace()
-		loadFail(e.message ?: "")
-	}
-	catch(e: JsonDataException)
-	{
-		e.printStackTrace()
-		loadFail(e.message ?: "")
-	}
-}
 
 @Dao
 abstract class ImportDao
