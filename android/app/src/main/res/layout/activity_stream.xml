@@ -38,6 +38,25 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"/>
 
+    <!-- Stats HUD: top-start overlay, never clickable/focusable so
+         it cannot steal touches from the stream or overlay menu. -->
+    <TextView
+        android:id="@+id/statsHud"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="8dp"
+        android:padding="6dp"
+        android:background="@color/stream_overlay_background"
+        android:textColor="@color/stream_text"
+        android:textSize="12sp"
+        android:fontFamily="monospace"
+        android:clickable="false"
+        android:focusable="false"
+        android:visibility="gone"
+        tools:visibility="visible"
+        tools:text="1280x720 H265 30fps 25.0Mbps lost 3 rec 1" />
+
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/overlay"
         android:layout_width="match_parent"
@@ -89,25 +108,39 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_normal_button"
-                    android:layout_width="60dp"
+                    android:layout_width="52dp"
                     android:layout_height="wrap_content"
+                    android:contentDescription="@string/preferences_display_mode_title_fit"
                     app:icon="@drawable/ic_display_normal"
                     app:iconTint="@color/stream_material_button_icon_tint"
                     app:strokeColor="@color/stream_text"/>
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_zoom_button"
-                    android:layout_width="60dp"
+                    android:layout_width="52dp"
                     android:layout_height="wrap_content"
+                    android:contentDescription="@string/preferences_display_mode_title_zoom"
                     app:icon="@drawable/ic_display_zoom"
                     app:iconTint="@color/stream_material_button_icon_tint"
                     app:strokeColor="@color/stream_text"/>
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_stretch_button"
-                    android:layout_width="60dp"
+                    android:layout_width="52dp"
                     android:layout_height="wrap_content"
+                    android:contentDescription="@string/preferences_display_mode_title_stretch"
                     app:icon="@drawable/ic_display_stretch"
+                    app:iconTint="@color/stream_material_button_icon_tint"
+                    app:strokeColor="@color/stream_text"/>
+                <!-- Compact reuses the Fit icon (smaller picture);
+                     content description names it. -->
+                <com.google.android.material.button.MaterialButton
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:id="@+id/display_mode_compact_button"
+                    android:layout_width="52dp"
+                    android:layout_height="wrap_content"
+                    android:contentDescription="@string/preferences_display_mode_title_compact"
+                    app:icon="@drawable/ic_display_normal"
                     app:iconTint="@color/stream_material_button_icon_tint"
                     app:strokeColor="@color/stream_text"/>
 
