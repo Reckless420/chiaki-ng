@@ -8,7 +8,9 @@
 #include <chiaki/thread.h>
 #include <chiaki/log.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct AMediaCodec AMediaCodec;
 typedef struct ANativeWindow ANativeWindow;
@@ -66,6 +68,32 @@ typedef struct android_chiaki_video_decoder_t
 	uint64_t frame_sequence; // strictly increasing, handed to the bridge
 	int consecutive_image_failures; // AImageReader acquire failures in a row; 5 = fail open
 	uint64_t dropped_stale_frames; // decoded frames skipped to catch up to live (frame-gen path)
+	// Video options (Settings, snapshot before setSurface; see
+	// android_chiaki_video_decoder_set_video_options). Defaults:
+	// low-latency ON, picture-order OFF, display Fit, overscan 100.
+	bool low_latency_enabled; // MediaCodec low-latency hints (feature 2)
+	bool picture_order_enabled; // Qualcomm picture-order key; only with low-latency
+	int display_mode; // 0=Fit 1=Zoom 2=Stretch 3=Compact (bridge present blit)
+	int overscan_percent; // 80..130, applied after the display mode
+	// Stats counters (feature 7). Atomics: written by the session
+	// video_sample callback and the decoder output thread, read by
+	// the JNI stats call on any thread. All cumulative for the
+	// decoder's lifetime (they survive fail-open / surface recreate).
+	_Atomic uint64_t stat_frames_received; // video_sample calls
+	_Atomic uint64_t stat_frames_decoded; // non-empty codec output buffers
+	_Atomic uint64_t stat_frames_lost; // session frames_lost + drop-to-live stale drops
+	_Atomic uint64_t stat_frames_recovered; // session frame_recovered events
+	_Atomic uint64_t stat_bytes_received; // video_sample bytes
+	_Atomic uint64_t stat_stock_presented; // stock-path frames rendered to surface
+	// Bridge presented/generated totals captured when a bridge is
+	// destroyed (fail-open), so the cumulative stats never go
+	// backwards when the bridge goes away.
+	_Atomic uint64_t stat_bridge_presented_base; // real + generated
+	_Atomic uint64_t stat_bridge_generated_base;
+	_Atomic int32_t stat_width; // real decoded size (target until known)
+	_Atomic int32_t stat_height;
+	_Atomic int stat_decoder_tier; // 2=full hints 1=core 0=standard/off -1=not started
+	_Atomic int stat_frame_gen_active; // bridge exists and presenting path is frame-gen
 } AndroidChiakiVideoDecoder;
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
@@ -78,5 +106,29 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 // multiplier_tenths: Manual cap in tenths, clamped to 15..20.
 void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder *decoder, bool enabled, int mode, int multiplier_tenths);
 bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+// Video options. StreamSession calls this before setSurface at
+// connect; values are stored on the decoder, low-latency /
+// picture-order are read at every codec creation (first start,
+// fail-open restart, surface recreate — all share one path), and
+// display_mode / overscan_percent are passed into the bridge config
+// at bridge creation AND pushed into a live bridge, so the display
+// toggle applies mid-stream on the next present. Decoder hint flags
+// re-sent mid-stream only take effect at the next codec creation.
+// display_mode: 0=Fit 1=Zoom 2=Stretch 3=Compact (anything else = Fit).
+// overscan_percent: clamped to 80..130.
+void android_chiaki_video_decoder_set_video_options(AndroidChiakiVideoDecoder *decoder, bool low_latency, bool picture_order, int display_mode, int overscan_percent);
+// Stats snapshot for the JNI DoubleArray(16) contract:
+//   [0] width  [1] height  [2] codec (0=H264, 1=H265, -1=unknown)
+//   [3] framesReceived cum  [4] framesDecoded cum  [5] framesLost cum
+//   [6] framesRecovered cum  [7] bytesReceived cum
+//   [8] arrivalToPresentMs recent avg or -1  [9] presentFps recent or -1
+//   [10] adaptiveSkipPercent or -1  [11] motionValue or -1
+//   [12] decoderTier (2/1/0, -1=not started)  [13] frameGenActive 0/1
+//   [14] generatedFrames cum  [15] presentedFrames cum
+// Bridge-only values ([8]-[11], generated part of [14]/[15]) read -1 /
+// last captured totals when frame generation is off or has failed
+// open. Safe to call any time on a live decoder; never blocks longer
+// than one frame (trylock on the codec mutex, atomics otherwise).
+void android_chiaki_video_decoder_get_stats(AndroidChiakiVideoDecoder *decoder, double out[16]);
 
 #endif

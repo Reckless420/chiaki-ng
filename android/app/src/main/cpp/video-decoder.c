@@ -18,7 +18,10 @@
 #include "zerofg_bridge.h"
 #endif
 
+#include <dlfcn.h> // AMediaCodec_getName is API 28+; resolve it at runtime (minSdk 26)
+#include <stdio.h> // snprintf, for the decoder component name
 #include <string.h>
+#include <strings.h> // strncasecmp, for decoder component-name matching
 #include <unistd.h> // usleep, for polling AImageReader for the next image
 #ifdef CHIAKI_ZEROFG_ENABLED
 #include <pthread.h> // pthread_detach/pthread_self in fail_open
@@ -59,6 +62,25 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	decoder->frame_sequence = 0;
 	decoder->consecutive_image_failures = 0;
 	decoder->dropped_stale_frames = 0;
+	// Video-option defaults if sessionSetVideoOptions is never called.
+	decoder->low_latency_enabled = true;
+	decoder->picture_order_enabled = false;
+	decoder->display_mode = 0; // Fit
+	decoder->overscan_percent = 100;
+	// Stats atomics (memset above zeroed the storage; atomic_init
+	// makes them usable).
+	atomic_init(&decoder->stat_frames_received, 0);
+	atomic_init(&decoder->stat_frames_decoded, 0);
+	atomic_init(&decoder->stat_frames_lost, 0);
+	atomic_init(&decoder->stat_frames_recovered, 0);
+	atomic_init(&decoder->stat_bytes_received, 0);
+	atomic_init(&decoder->stat_stock_presented, 0);
+	atomic_init(&decoder->stat_bridge_presented_base, 0);
+	atomic_init(&decoder->stat_bridge_generated_base, 0);
+	atomic_init(&decoder->stat_width, target_width);
+	atomic_init(&decoder->stat_height, target_height);
+	atomic_init(&decoder->stat_decoder_tier, -1); // not started
+	atomic_init(&decoder->stat_frame_gen_active, 0);
 	return chiaki_mutex_init(&decoder->codec_mutex, false);
 }
 
@@ -79,14 +101,25 @@ static void bridge_log_sink(void *user, int level, const char *msg)
 #endif
 
 // Destroy the bridge if one exists. Safe to call with no bridge.
-// (No-op when the bridge is not compiled in.)
+// (No-op when the bridge is not compiled in.) Caller MUST hold
+// codec_mutex: the stats call reads decoder->bridge under that mutex,
+// so every bridge destroy/null assignment is serialised against it.
+// Captures the bridge's presented/generated totals into the decoder's
+// cumulative base counters first, so stats never go backwards across
+// a fail-open.
 static void destroy_bridge(AndroidChiakiVideoDecoder *decoder)
 {
 #ifdef CHIAKI_ZEROFG_ENABLED
 	if(decoder->bridge)
 	{
+		ZerofgBridgeStats bs = zerofg_bridge_stats(decoder->bridge);
+		atomic_fetch_add_explicit(&decoder->stat_bridge_presented_base,
+			bs.real_frames_presented + bs.generated_frames_presented, memory_order_relaxed);
+		atomic_fetch_add_explicit(&decoder->stat_bridge_generated_base,
+			bs.generated_frames_presented, memory_order_relaxed);
 		zerofg_bridge_destroy(decoder->bridge);
 		decoder->bridge = NULL;
+		atomic_store_explicit(&decoder->stat_frame_gen_active, 0, memory_order_relaxed);
 	}
 #else
 	(void)decoder;
@@ -105,11 +138,13 @@ static void destroy_image_reader(AndroidChiakiVideoDecoder *decoder)
 		decoder->image_reader = NULL;
 	}
 }
+#endif
 
 // Record the codec's current output size after an
 // AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED event (the stream can
 // differ from the requested target size). Caller is the output
-// thread; codec must be non-NULL.
+// thread; codec must be non-NULL. Runs in stock mode too so the
+// stats width/height are the real decoded size, not just the target.
 static void record_output_format(AndroidChiakiVideoDecoder *decoder)
 {
 	AMediaFormat *format = AMediaCodec_getOutputFormat(decoder->codec);
@@ -121,54 +156,192 @@ static void record_output_format(AndroidChiakiVideoDecoder *decoder)
 		{
 			decoder->output_width = w;
 			decoder->output_height = h;
+			atomic_store_explicit(&decoder->stat_width, w, memory_order_relaxed);
+			atomic_store_explicit(&decoder->stat_height, h, memory_order_relaxed);
 		}
 		AMediaFormat_delete(format);
 	}
 }
-#endif
+
+// Low-latency decoder hints (feature 2), ported from Kagami
+// (Kagami-4X by Androidxxt01, AGPL — see their video-decoder.c):
+// component-name detection, the vendor key sets, and the
+// full -> core -> standard configure retry ladder. Two deliberate
+// differences from Kagami: the Qualcomm picture-order key is only
+// set when Ashton's picture-order toggle is on, and each retry uses
+// a freshly created codec, not just a fresh format — a failed
+// AMediaCodec_configure() can leave the codec in an error state
+// where a second configure on the same instance is not guaranteed
+// to be accepted, so recreating is the safe ladder step. Kagami's
+// HDR color keys and window frame-rate hint are NOT ported (out of
+// scope here).
+typedef struct decoder_vendor_t
+{
+	bool qualcomm;
+	bool amlogic;
+	bool hisilicon;
+	bool exynos;
+} DecoderVendor;
+
+// Copy the codec component name (e.g. "c2.qti.avc.decoder") into buf.
+// AMediaCodec_getName/releaseName are API 28+ and minSdk is 26, so
+// resolve them at runtime like Kagami does. Returns false (buf set
+// to "unknown") when unavailable; vendor keys are then skipped and
+// only the generic hints are tried.
+static bool decoder_component_name(AMediaCodec *codec, char *buf, size_t buf_size)
+{
+	snprintf(buf, buf_size, "unknown");
+	typedef media_status_t (*GetNameFn)(AMediaCodec *, char **);
+	typedef void (*ReleaseNameFn)(AMediaCodec *, char *);
+	void *mndk = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
+	if(!mndk)
+		return false;
+	GetNameFn get_name = (GetNameFn)dlsym(mndk, "AMediaCodec_getName");
+	ReleaseNameFn release_name = (ReleaseNameFn)dlsym(mndk, "AMediaCodec_releaseName");
+	bool ok = false;
+	char *cname = NULL;
+	if(get_name && get_name(codec, &cname) == AMEDIA_OK && cname)
+	{
+		snprintf(buf, buf_size, "%s", cname);
+		ok = true;
+		if(release_name)
+			release_name(codec, cname);
+	}
+	dlclose(mndk);
+	return ok;
+}
+
+static DecoderVendor decoder_vendor_from_name(const char *cname)
+{
+	DecoderVendor v = { false, false, false, false };
+	v.qualcomm = strncasecmp(cname, "c2.qti", 6) == 0 || strncasecmp(cname, "omx.qcom", 8) == 0;
+	v.amlogic = strncasecmp(cname, "c2.amlogic", 10) == 0 || strncasecmp(cname, "omx.amlogic", 11) == 0;
+	v.hisilicon = strncasecmp(cname, "c2.hisi", 7) == 0 || strncasecmp(cname, "omx.hisi", 8) == 0;
+	v.exynos = strncasecmp(cname, "c2.exynos", 9) == 0 || strncasecmp(cname, "omx.exynos", 10) == 0;
+	return v;
+}
+
+// Build a fresh configure format for one ladder tier:
+//   2 = full hints (generic + vendor keys for the detected component)
+//   1 = core hints (low-latency + priority only, Kagami's retry)
+//   0 = standard (mime/size only — the pre-feature behaviour)
+// Caller deletes the returned format.
+static AMediaFormat *decoder_format_for_tier(AndroidChiakiVideoDecoder *decoder, const char *mime, int tier, DecoderVendor vendor)
+{
+	AMediaFormat *format = AMediaFormat_new();
+	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+	if(tier == 2)
+	{
+		bool is_hevc = chiaki_codec_is_h265(decoder->target_codec);
+		AMediaFormat_setInt32(format, "priority", 0);
+		AMediaFormat_setInt32(format, "operating-rate", 240);
+		// Kagami: HEVC on Amlogic rejects/misbehaves with the
+		// generic low-latency key; every other combination gets it.
+		if(!(is_hevc && vendor.amlogic))
+			AMediaFormat_setInt32(format, "low-latency", 1);
+		if(vendor.amlogic && !is_hevc)
+			AMediaFormat_setInt32(format, "vendor.low-latency.enable", 1);
+		if(vendor.qualcomm)
+		{
+			AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
+			if(decoder->picture_order_enabled)
+				AMediaFormat_setInt32(format, "vendor.qti-ext-dec-picture-order.enable", 1);
+		}
+		if(vendor.hisilicon)
+		{
+			AMediaFormat_setInt32(format, "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1);
+			AMediaFormat_setInt32(format, "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1);
+		}
+		if(vendor.exynos)
+			AMediaFormat_setInt32(format, "vendor.rtc-ext-dec-low-latency.enable", 1);
+	}
+	else if(tier == 1)
+	{
+		AMediaFormat_setInt32(format, "low-latency", 1);
+		AMediaFormat_setInt32(format, "priority", 0);
+	}
+	return format;
+}
 
 // Start the decoder. Caller MUST hold codec_mutex. `output_window` is
 // the ANativeWindow MediaCodec renders into — the display window in
 // stock mode, or the AImageReader window when frame generation is on
 // (frames are captured instead of rendered to screen). Creates
 // the codec, configures it, starts it, spawns the output thread.
+// This is the ONLY codec-creation path (first start, fail-open
+// restart and stock retry all come through here), so the low-latency
+// hints apply with frame generation on and off alike.
 // Returns CHIAKI_ERR_SUCCESS; on error the codec is deleted and
 // decoder->codec is NULL. (Factored out of set_surface so both the
 // first start and the fail-open restart use the same code.)
 static ChiakiErrorCode start_decoder_locked(AndroidChiakiVideoDecoder *decoder, ANativeWindow *output_window)
 {
 	const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
-	CHIAKI_LOGI(decoder->log, "Initializing decoder with mime %s", mime);
+	CHIAKI_LOGI(decoder->log, "Initializing decoder with mime %s (low_latency=%d picture_order=%d)",
+		mime, decoder->low_latency_enabled ? 1 : 0, decoder->picture_order_enabled ? 1 : 0);
+	atomic_store_explicit(&decoder->stat_decoder_tier, -1, memory_order_relaxed);
 
-	decoder->codec = AMediaCodec_createDecoderByType(mime);
-	if(!decoder->codec)
+	// Configure ladder: low-latency on tries full -> core -> standard
+	// so a rejected hint key can never break startup; off is exactly
+	// the old single standard configure. Each attempt gets a fresh
+	// format AND a fresh codec (see the Kagami port note above).
+	static const int tiers_low_latency[] = { 2, 1, 0 };
+	static const int tiers_standard[] = { 0 };
+	const int *tiers = decoder->low_latency_enabled ? tiers_low_latency : tiers_standard;
+	int tier_count = decoder->low_latency_enabled ? 3 : 1;
+	char component[128] = "unknown";
+	DecoderVendor vendor = { false, false, false, false };
+	media_status_t r = AMEDIA_ERROR_UNKNOWN;
+	int accepted_tier = -1;
+	for(int i = 0; i < tier_count; i++)
 	{
-		CHIAKI_LOGE(decoder->log, "Failed to create AMediaCodec for mime type %s", mime);
-		return CHIAKI_ERR_UNKNOWN;
-	}
-
-	AMediaFormat *format = AMediaFormat_new();
-	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
-
-	media_status_t r = AMediaCodec_configure(decoder->codec, format, output_window, NULL, 0);
-	if(r != AMEDIA_OK)
-	{
-		CHIAKI_LOGE(decoder->log, "AMediaCodec_configure() failed: %d", (int)r);
+		decoder->codec = AMediaCodec_createDecoderByType(mime);
+		if(!decoder->codec)
+		{
+			CHIAKI_LOGE(decoder->log, "Failed to create AMediaCodec for mime type %s", mime);
+			return CHIAKI_ERR_UNKNOWN;
+		}
+		if(i == 0)
+		{
+			decoder_component_name(decoder->codec, component, sizeof(component));
+			vendor = decoder_vendor_from_name(component);
+			CHIAKI_LOGI(decoder->log, "Video decoder component: %s (qti=%d aml=%d hisi=%d exynos=%d)",
+				component, vendor.qualcomm ? 1 : 0, vendor.amlogic ? 1 : 0,
+				vendor.hisilicon ? 1 : 0, vendor.exynos ? 1 : 0);
+		}
+		AMediaFormat *format = decoder_format_for_tier(decoder, mime, tiers[i], vendor);
+		r = AMediaCodec_configure(decoder->codec, format, output_window, NULL, 0);
 		AMediaFormat_delete(format);
+		if(r == AMEDIA_OK)
+		{
+			accepted_tier = tiers[i];
+			break;
+		}
+		if(i + 1 < tier_count)
+			CHIAKI_LOGW(decoder->log, "AMediaCodec_configure() tier %d failed (%d), retrying tier %d with a fresh codec",
+				tiers[i], (int)r, tiers[i + 1]);
 		AMediaCodec_delete(decoder->codec);
 		decoder->codec = NULL;
+	}
+	if(accepted_tier < 0)
+	{
+		CHIAKI_LOGE(decoder->log, "AMediaCodec_configure() failed: %d", (int)r);
 		return CHIAKI_ERR_UNKNOWN;
 	}
+	atomic_store_explicit(&decoder->stat_decoder_tier, accepted_tier, memory_order_relaxed);
+	CHIAKI_LOGI(decoder->log, "Video decoder configured: component %s, low-latency tier %d (%s)",
+		component, accepted_tier,
+		accepted_tier == 2 ? "full hints" : accepted_tier == 1 ? "core hints" : "standard");
 
 	r = AMediaCodec_start(decoder->codec);
-	AMediaFormat_delete(format);
 	if(r != AMEDIA_OK)
 	{
 		CHIAKI_LOGE(decoder->log, "AMediaCodec_start() failed: %d", (int)r);
 		AMediaCodec_delete(decoder->codec);
 		decoder->codec = NULL;
+		atomic_store_explicit(&decoder->stat_decoder_tier, -1, memory_order_relaxed);
 		return CHIAKI_ERR_UNKNOWN;
 	}
 
@@ -178,6 +351,7 @@ static ChiakiErrorCode start_decoder_locked(AndroidChiakiVideoDecoder *decoder, 
 		CHIAKI_LOGE(decoder->log, "Failed to create output thread for AMediaCodec");
 		AMediaCodec_delete(decoder->codec);
 		decoder->codec = NULL;
+		atomic_store_explicit(&decoder->stat_decoder_tier, -1, memory_order_relaxed);
 		return err;
 	}
 
@@ -299,6 +473,100 @@ void android_chiaki_video_decoder_set_frame_generation(AndroidChiakiVideoDecoder
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 }
 
+void android_chiaki_video_decoder_set_video_options(AndroidChiakiVideoDecoder *decoder, bool low_latency, bool picture_order, int display_mode, int overscan_percent)
+{
+	// Clamp here as well as in Kotlin: the bridge/codec only ever see
+	// display_mode 0..3 and overscan 80..130, whatever was sent.
+	if(display_mode < 0 || display_mode > 3)
+		display_mode = 0; // Fit
+	if(overscan_percent < 80)
+		overscan_percent = 80;
+	else if(overscan_percent > 130)
+		overscan_percent = 130;
+	chiaki_mutex_lock(&decoder->codec_mutex);
+	decoder->low_latency_enabled = low_latency;
+	decoder->picture_order_enabled = picture_order;
+	decoder->display_mode = display_mode;
+	decoder->overscan_percent = overscan_percent;
+#ifdef CHIAKI_ZEROFG_ENABLED
+	// Display mode / overscan apply LIVE: push them into the
+	// existing bridge so the next present blit uses them (the
+	// Settings toggle re-calls this mid-stream). Lock order
+	// codec -> bridge, as everywhere else. No bridge (frame-gen
+	// off / failed open) = stored values apply at next creation.
+	if(decoder->bridge)
+		zerofg_bridge_set_display_mode(decoder->bridge, display_mode, overscan_percent);
+#endif
+	if(decoder->codec)
+	{
+		// Low-latency / picture-order are configure-time keys: the
+		// running codec keeps its snapshot and the stored values
+		// apply at the next codec creation (fail-open restart,
+		// surface recreate, next connect). Display mode / overscan
+		// were applied live above.
+		CHIAKI_LOGI(decoder->log, "Video options changed mid-stream (low_latency=%d picture_order=%d display_mode=%d overscan=%d); display applied live, decoder hints at next codec creation",
+			low_latency ? 1 : 0, picture_order ? 1 : 0, display_mode, overscan_percent);
+	}
+	else
+	{
+		CHIAKI_LOGI(decoder->log, "Video options: low_latency=%d picture_order=%d display_mode=%d overscan=%d",
+			low_latency ? 1 : 0, picture_order ? 1 : 0, display_mode, overscan_percent);
+	}
+	chiaki_mutex_unlock(&decoder->codec_mutex);
+}
+
+void android_chiaki_video_decoder_get_stats(AndroidChiakiVideoDecoder *decoder, double out[16])
+{
+	// Defaults: no data / not applicable. Indices per video-decoder.h.
+	out[0] = (double)atomic_load_explicit(&decoder->stat_width, memory_order_relaxed);
+	out[1] = (double)atomic_load_explicit(&decoder->stat_height, memory_order_relaxed);
+	out[2] = decoder->target_codec == CHIAKI_CODEC_H264 ? 0.0
+		: chiaki_codec_is_h265(decoder->target_codec) ? 1.0 : -1.0;
+	out[3] = (double)atomic_load_explicit(&decoder->stat_frames_received, memory_order_relaxed);
+	out[4] = (double)atomic_load_explicit(&decoder->stat_frames_decoded, memory_order_relaxed);
+	out[5] = (double)atomic_load_explicit(&decoder->stat_frames_lost, memory_order_relaxed);
+	out[6] = (double)atomic_load_explicit(&decoder->stat_frames_recovered, memory_order_relaxed);
+	out[7] = (double)atomic_load_explicit(&decoder->stat_bytes_received, memory_order_relaxed);
+	out[8] = -1.0; // arrival->present: bridge only
+	out[9] = -1.0; // present fps: bridge only
+	out[10] = -1.0; // adaptive skip %: bridge only
+	out[11] = -1.0; // motion: bridge only
+	out[12] = (double)atomic_load_explicit(&decoder->stat_decoder_tier, memory_order_relaxed);
+	out[13] = (double)atomic_load_explicit(&decoder->stat_frame_gen_active, memory_order_relaxed);
+	uint64_t generated = atomic_load_explicit(&decoder->stat_bridge_generated_base, memory_order_relaxed);
+	uint64_t presented = atomic_load_explicit(&decoder->stat_stock_presented, memory_order_relaxed)
+		+ atomic_load_explicit(&decoder->stat_bridge_presented_base, memory_order_relaxed);
+#ifdef CHIAKI_ZEROFG_ENABLED
+	// The bridge pointer is only stable under codec_mutex (every
+	// create/destroy/null assignment holds it). Trylock, never wait:
+	// set_surface holds the mutex across bridge creation (Vulkan
+	// init), and a stats poll must not stall behind that. On a
+	// failed trylock the atomic snapshot above stands and the
+	// bridge-only fields keep their -1 / captured-base values for
+	// this one poll. Lock order codec -> bridge matches
+	// set_surface / fail_open / destroy_bridge.
+	if(chiaki_mutex_trylock(&decoder->codec_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		if(decoder->bridge)
+		{
+			ZerofgBridgeStats bs = zerofg_bridge_stats(decoder->bridge);
+			out[8] = bs.arrival_to_present_ms;
+			out[9] = bs.present_fps;
+			out[10] = bs.adaptive_skip_percent;
+			out[11] = bs.motion_value;
+			out[13] = decoder->frame_gen_enabled ? 1.0 : 0.0;
+			generated += bs.generated_frames_presented;
+			presented += bs.real_frames_presented + bs.generated_frames_presented;
+		}
+		else
+			out[13] = 0.0;
+		chiaki_mutex_unlock(&decoder->codec_mutex);
+	}
+#endif
+	out[14] = (double)generated;
+	out[15] = (double)presented;
+}
+
 // Caller must NOT hold codec_mutex and must NOT be the output
 // thread (callers: fini, set_surface surface-removed), so joining
 // the output thread here is always possible. A non-NULL codec
@@ -344,6 +612,7 @@ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
 	chiaki_mutex_lock(&decoder->codec_mutex);
 	AMediaCodec_delete(decoder->codec);
 	decoder->codec = NULL;
+	atomic_store_explicit(&decoder->stat_decoder_tier, -1, memory_order_relaxed); // not started
 #ifdef CHIAKI_ZEROFG_ENABLED
 	destroy_image_reader(decoder);
 #endif
@@ -364,8 +633,12 @@ void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder)
 		kill_decoder(decoder);
 	// No output thread can be running now (joined by kill_decoder,
 	// or never started), so bridge/reader/window teardown is safe.
-	// Bridge first: it was created with the window.
+	// Bridge first: it was created with the window. destroy_bridge
+	// requires codec_mutex held (stats reads the bridge pointer
+	// under it).
+	chiaki_mutex_lock(&decoder->codec_mutex);
 	destroy_bridge(decoder);
+	chiaki_mutex_unlock(&decoder->codec_mutex);
 #ifdef CHIAKI_ZEROFG_ENABLED
 	destroy_image_reader(decoder);
 #endif
@@ -405,7 +678,11 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		// (e.g. bridge created, codec start failed): otherwise
 		// they leak and a later set_surface overwrites them.
 		// Bridge first: it was created with the window.
+		// destroy_bridge requires codec_mutex held (stats reads
+		// the bridge pointer under it).
+		chiaki_mutex_lock(&decoder->codec_mutex);
 		destroy_bridge(decoder);
+		chiaki_mutex_unlock(&decoder->codec_mutex);
 		chiaki_mutex_lock(&decoder->codec_mutex);
 		if(decoder->window)
 		{
@@ -514,6 +791,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		bridge_config.multiplier_tenths = (uint32_t)decoder->frame_gen_multiplier_tenths;
 		bridge_config.phase = 0.5f;
 		bridge_config.frame_context_count = 3;
+		bridge_config.display_mode = decoder->display_mode;
+		bridge_config.overscan_percent = decoder->overscan_percent;
 		bridge_config.log_fn = bridge_log_sink;
 		bridge_config.log_user = decoder->log;
 		decoder->bridge = zerofg_bridge_create(decoder->window, (uint32_t)decoder->target_width,
@@ -523,6 +802,8 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 			CHIAKI_LOGI(decoder->log, "Frame generation bridge failed to start; falling back to stock path");
 			decoder->frame_gen_enabled = false;
 		}
+		else
+			atomic_store_explicit(&decoder->stat_frame_gen_active, 1, memory_order_relaxed);
 	}
 #endif
 
@@ -564,8 +845,7 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		if(rr != AMEDIA_OK || !decoder->image_reader)
 		{
 			CHIAKI_LOGI(decoder->log, "AImageReader creation failed (%d); falling back to stock path", (int)rr);
-			zerofg_bridge_destroy(decoder->bridge);
-			decoder->bridge = NULL;
+			destroy_bridge(decoder);
 			decoder->frame_gen_enabled = false;
 			output_window = decoder->window;
 		}
@@ -576,8 +856,7 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 			{
 				CHIAKI_LOGI(decoder->log, "AImageReader window failed; falling back to stock path");
 				destroy_image_reader(decoder);
-				zerofg_bridge_destroy(decoder->bridge);
-				decoder->bridge = NULL;
+				destroy_bridge(decoder);
 				decoder->frame_gen_enabled = false;
 				output_window = decoder->window;
 			}
@@ -599,8 +878,7 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 			// The frame-gen codec failed to start: the bridge and
 			// reader are useless without it. Destroy both and
 			// retry stock.
-			zerofg_bridge_destroy(decoder->bridge);
-			decoder->bridge = NULL;
+			destroy_bridge(decoder);
 			destroy_image_reader(decoder);
 			decoder->frame_gen_enabled = false;
 			err = start_decoder_locked(decoder, decoder->window);
@@ -619,6 +897,17 @@ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, in
 {
 	bool r = true;
 	AndroidChiakiVideoDecoder *decoder = user;
+	// Stats counters (feature 7; received/bytes/lost/recovered
+	// accounting ported from Kagami's video_sample). Counted on
+	// arrival, before the codec checks: a sample dropped because
+	// the decoder is down was still received, and frames_lost /
+	// frame_recovered are session-level events either way.
+	atomic_fetch_add_explicit(&decoder->stat_frames_received, 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&decoder->stat_bytes_received, (uint64_t)buf_size, memory_order_relaxed);
+	if(frames_lost > 0)
+		atomic_fetch_add_explicit(&decoder->stat_frames_lost, (uint64_t)frames_lost, memory_order_relaxed);
+	if(frame_recovered)
+		atomic_fetch_add_explicit(&decoder->stat_frames_recovered, 1, memory_order_relaxed);
 	chiaki_mutex_lock(&decoder->codec_mutex);
 
 	if(!decoder->codec)
@@ -722,6 +1011,8 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 			if(decoder->frame_gen_enabled && decoder->bridge)
 			{
 				bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+				if(info.size != 0)
+					atomic_fetch_add_explicit(&decoder->stat_frames_decoded, 1, memory_order_relaxed);
 				// Drop-to-live: if newer decoded frames are already
 				// waiting in the codec, this one is stale — release
 				// it unrendered and take the newest instead of
@@ -777,6 +1068,11 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 					}
 					AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, false);
 					decoder->dropped_stale_frames++;
+					// Stats: the stale frame was decoded but will
+					// never be presented (lost), and the newer
+					// frame taken in its place was decoded too.
+					atomic_fetch_add_explicit(&decoder->stat_frames_lost, 1, memory_order_relaxed);
+					atomic_fetch_add_explicit(&decoder->stat_frames_decoded, 1, memory_order_relaxed);
 					dropped_this_round++;
 					if(decoder->dropped_stale_frames == 1 || decoder->dropped_stale_frames % 300 == 0)
 						CHIAKI_LOGI(decoder->log, "Frame generation dropped stale decoded frame(s) to catch up to live (total %llu)",
@@ -845,6 +1141,8 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 						AHardwareBuffer_describe(hb, &desc);
 						decoder->output_width = (int32_t)desc.width;
 						decoder->output_height = (int32_t)desc.height;
+						atomic_store_explicit(&decoder->stat_width, decoder->output_width, memory_order_relaxed);
+						atomic_store_explicit(&decoder->stat_height, decoder->output_height, memory_order_relaxed);
 						decoder->output_format = (int32_t)desc.format;
 						decoder->output_format_known = true;
 						CHIAKI_LOGI(decoder->log, "Frame-gen output format: %dx%d, AHardwareBuffer format %d (0x%x), stride %u, usage 0x%llx",
@@ -893,6 +1191,13 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 			else
 #endif
 			{
+				// Stock path: a non-empty buffer is decoded and
+				// rendered to the surface in one step.
+				if(info.size != 0)
+				{
+					atomic_fetch_add_explicit(&decoder->stat_frames_decoded, 1, memory_order_relaxed);
+					atomic_fetch_add_explicit(&decoder->stat_stock_presented, 1, memory_order_relaxed);
+				}
 				AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status, info.size != 0);
 				if(info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
 				{
@@ -903,12 +1208,10 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 		}
 		else if(status == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
 		{
-			// Stock path ignores this; frame-gen uses it to learn
-			// the real output size (the stream can differ from the
-			// requested target size).
-#ifdef CHIAKI_ZEROFG_ENABLED
+			// Learn the real output size (the stream can differ
+			// from the requested target size) for frame-gen and
+			// for the stats width/height in stock mode.
 			record_output_format(decoder);
-#endif
 		}
 		else if(status == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
 		{

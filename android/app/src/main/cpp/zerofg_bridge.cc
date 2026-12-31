@@ -451,6 +451,15 @@ struct ZerofgBridge {
 
     bool failed_open = false;
     ZerofgBridgeStats stats;
+
+    // Feature 7 HUD stats state (all guarded by mutex, like stats).
+    // EMAs use alpha 0.1 (~last 20 frames) so the HUD reads recent
+    // behaviour, not session averages. -1/0 = no sample yet.
+    double arrival_present_ema_ms = -1.0;   // real arrival -> present queued
+    double present_interval_ema_us = 0.0;   // successive presents (S + R)
+    uint64_t last_any_present_us = 0;
+    uint64_t cum_generate_decisions = 0;    // pairs where generation ran
+    uint64_t cum_adaptive_skips = 0;        // pairs skipped for motion
 };
 
 // Push constants for yuv2rgb.comp. Must match the shader exactly
@@ -500,6 +509,22 @@ static uint64_t now_us() {
     return (uint64_t)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Feature 7 HUD: record one queued present (generated or real) into
+// the present-interval EMA behind present_fps. Intervals outside
+// (0, 500 ms) are stalls/resyncs, not cadence: they reset the
+// anchor without polluting the EMA.
+static void note_present_for_stats(ZerofgBridge *b, uint64_t present_us) {
+    if (b->last_any_present_us != 0 && present_us > b->last_any_present_us) {
+        uint64_t interval = present_us - b->last_any_present_us;
+        if (interval < 500000) {
+            b->present_interval_ema_us = b->present_interval_ema_us == 0.0
+                ? (double)interval
+                : 0.9 * b->present_interval_ema_us + 0.1 * (double)interval;
+        }
+    }
+    b->last_any_present_us = present_us;
+}
+
 // ---------------------------------------------------------------------------
 // Mode / multiplier / output-deadline scheduler.
 //
@@ -531,6 +556,17 @@ static uint64_t now_us() {
 static constexpr float kMotionSkipEnter = 0.08f;
 static constexpr float kMotionSkipExit = 0.05f;
 static constexpr float kMotionEmaAlpha = 0.5f;
+
+// Normalise display mode / overscan (feature 6), shared by bridge
+// creation and the live mid-stream update: invalid mode = Fit,
+// overscan <= 0 (zero-initialised legacy config) = 100, otherwise
+// clamp 80..130.
+static void normalize_display_config(int *display_mode, int *overscan_percent) {
+    if (*display_mode < 0 || *display_mode > 3) *display_mode = 0;
+    if (*overscan_percent <= 0) *overscan_percent = 100;
+    if (*overscan_percent < 80) *overscan_percent = 80;
+    if (*overscan_percent > 130) *overscan_percent = 130;
+}
 
 static bool bridge_manual_mode(const ZerofgBridge *b) {
     return b->config.mode == kZerofgModeManual;
@@ -2739,6 +2775,89 @@ static ZerofgBridgeStatus generate_frame(ZerofgBridge *b,
 // add the Presenter only if it stutters or judders.
 // ---------------------------------------------------------------------------
 
+// Display modes (feature 6): compute the present blit's src/dst
+// rects. Pure integer/float math, no Vulkan types, so it can be
+// unit-checked standalone.
+//   mode 0 Fit:     letterbox, preserve aspect (default)
+//   mode 1 Zoom:    fill the extent, crop the overflow
+//   mode 2 Stretch: full extent, aspect not preserved
+//   mode 3 Compact: Fit scaled 0.85, centred
+// overscan_percent (80..130) then scales the result about the
+// centre. Where the scaled dst would exceed the swapchain extent,
+// the src is centre-cropped by the overflow fraction instead (dst
+// offsets must stay inside the extent for Vulkan validity); where
+// it is smaller, dst shrinks and the caller clears black first.
+// Default Fit/100 with the layout shaping the surface to the video
+// aspect gives dst = full extent, src = full frame: identical to
+// the pre-feature blit. The transposed case (swapchain portrait vs
+// stream landscape or vice versa — transient rotation extent)
+// letterboxes under Fit/Compact, crops under Zoom, and Stretch
+// falls back to Fit there so a rotation transient never stretches
+// the frame sideways (the old transposed guard's behaviour).
+struct PresentBlitRect {
+    int32_t src_x0, src_y0, src_x1, src_y1;
+    int32_t dst_x0, dst_y0, dst_x1, dst_y1;
+    bool needs_clear;  // dst does not cover the full extent
+};
+static PresentBlitRect compute_present_blit_rect(uint32_t width, uint32_t height,
+                                                 uint32_t extent_w, uint32_t extent_h,
+                                                 int display_mode,
+                                                 int overscan_percent) {
+    PresentBlitRect r = {0, 0, (int32_t)width, (int32_t)height,
+                         0, 0, (int32_t)extent_w, (int32_t)extent_h, false};
+    if (width == 0 || height == 0 || extent_w == 0 || extent_h == 0)
+        return r;
+    if (display_mode < 0 || display_mode > 3) display_mode = 0;
+    if (overscan_percent <= 0) overscan_percent = 100;
+    if (overscan_percent < 80) overscan_percent = 80;
+    if (overscan_percent > 130) overscan_percent = 130;
+    const bool transposed = (width >= height) != (extent_w >= extent_h);
+    if (transposed && display_mode == 2) display_mode = 0;  // Stretch -> Fit
+    float dw, dh;
+    if (display_mode == 2) {
+        dw = (float)extent_w;
+        dh = (float)extent_h;
+    } else {
+        float sx = (float)extent_w / (float)width;
+        float sy = (float)extent_h / (float)height;
+        float scale = (display_mode == 1) ? std::max(sx, sy)   // Zoom
+                                          : std::min(sx, sy);  // Fit/Compact
+        if (display_mode == 3) scale *= 0.85f;
+        dw = width * scale;
+        dh = height * scale;
+    }
+    const float overscan = overscan_percent / 100.0f;
+    dw *= overscan;
+    dh *= overscan;
+    // Overflow past the extent becomes a centred src crop.
+    float src_w = (float)width, src_h = (float)height;
+    if (dw > (float)extent_w) {
+        src_w = width * ((float)extent_w / dw);
+        dw = (float)extent_w;
+    }
+    if (dh > (float)extent_h) {
+        src_h = height * ((float)extent_h / dh);
+        dh = (float)extent_h;
+    }
+    auto clamp_i = [](int32_t v, int32_t lo, int32_t hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    };
+    int32_t dst_w = clamp_i((int32_t)(dw + 0.5f), 1, (int32_t)extent_w);
+    int32_t dst_h = clamp_i((int32_t)(dh + 0.5f), 1, (int32_t)extent_h);
+    r.dst_x0 = ((int32_t)extent_w - dst_w) / 2;
+    r.dst_y0 = ((int32_t)extent_h - dst_h) / 2;
+    r.dst_x1 = r.dst_x0 + dst_w;
+    r.dst_y1 = r.dst_y0 + dst_h;
+    int32_t crop_w = clamp_i((int32_t)(src_w + 0.5f), 1, (int32_t)width);
+    int32_t crop_h = clamp_i((int32_t)(src_h + 0.5f), 1, (int32_t)height);
+    r.src_x0 = ((int32_t)width - crop_w) / 2;
+    r.src_y0 = ((int32_t)height - crop_h) / 2;
+    r.src_x1 = r.src_x0 + crop_w;
+    r.src_y1 = r.src_y0 + crop_h;
+    r.needs_clear = dst_w < (int32_t)extent_w || dst_h < (int32_t)extent_h;
+    return r;
+}
+
 // Returns kOk with *dropped_out=true when the acquire timed out and
 // this one present was dropped (not a failure: do not fail open,
 // but do not count it as presented either). desired_present_us is
@@ -2852,36 +2971,17 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
         image_barrier(cmd, swap_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         image_barrier(cmd, src_image, *src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         *src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        VkImageBlit blit = {};
-        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.srcSubresource.layerCount = 1;
-        blit.srcOffsets[1].x = (int32_t)width;
-        blit.srcOffsets[1].y = (int32_t)height;
-        blit.srcOffsets[1].z = 1;
-        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.dstSubresource.layerCount = 1;
-        // The AspectRatioFrameLayout normally shapes the SurfaceView to
-        // the video aspect (FIT/ZOOM/STRETCH are layout decisions), so
-        // a full-extent blit is correct. Guard only the transposed
-        // case — swapchain portrait while stream is landscape or vice
-        // versa (transient rotation extent, or a full-screen surface):
-        // letterbox centred with black bars instead of stretching the
-        // frame sideways/zoomed. Same-orientation aspect differences
-        // (user-picked STRETCH) are left alone.
-        int32_t dst_x0 = 0, dst_y0 = 0;
-        int32_t dst_x1 = (int32_t)b->swapchain_extent.width;
-        int32_t dst_y1 = (int32_t)b->swapchain_extent.height;
-        bool stream_landscape = width >= height;
-        bool extent_landscape = b->swapchain_extent.width >= b->swapchain_extent.height;
-        if (stream_landscape != extent_landscape && width > 0 && height > 0) {
-            float scale = std::min((float)b->swapchain_extent.width / (float)width,
-                                   (float)b->swapchain_extent.height / (float)height);
-            int32_t dw = (int32_t)(width * scale);
-            int32_t dh = (int32_t)(height * scale);
-            dst_x0 = ((int32_t)b->swapchain_extent.width - dw) / 2;
-            dst_y0 = ((int32_t)b->swapchain_extent.height - dh) / 2;
-            dst_x1 = dst_x0 + dw;
-            dst_y1 = dst_y0 + dh;
+        // Display mode + overscan (feature 6) own the aspect here:
+        // with frame generation on, the layout gives the bridge the
+        // full surface and this blit letterboxes / crops / stretches
+        // / shrinks per the setting (see compute_present_blit_rect).
+        // Same single blit as before, no extra pass; a black clear
+        // is recorded first only when the dst leaves bars.
+        PresentBlitRect rect = compute_present_blit_rect(
+            width, height, b->swapchain_extent.width,
+            b->swapchain_extent.height, b->config.display_mode,
+            b->config.overscan_percent);
+        if (rect.needs_clear) {
             VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
             VkImageSubresourceRange range = {};
             range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2890,10 +2990,20 @@ static ZerofgBridgeStatus present_image(ZerofgBridge *b, VkImage src_image,
             vkCmdClearColorImage(cmd, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &black, 1, &range);
         }
-        blit.dstOffsets[0].x = dst_x0;
-        blit.dstOffsets[0].y = dst_y0;
-        blit.dstOffsets[1].x = dst_x1;
-        blit.dstOffsets[1].y = dst_y1;
+        VkImageBlit blit = {};
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets[0].x = rect.src_x0;
+        blit.srcOffsets[0].y = rect.src_y0;
+        blit.srcOffsets[1].x = rect.src_x1;
+        blit.srcOffsets[1].y = rect.src_y1;
+        blit.srcOffsets[1].z = 1;
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.layerCount = 1;
+        blit.dstOffsets[0].x = rect.dst_x0;
+        blit.dstOffsets[0].y = rect.dst_y0;
+        blit.dstOffsets[1].x = rect.dst_x1;
+        blit.dstOffsets[1].y = rect.dst_y1;
         blit.dstOffsets[1].z = 1;
         vkCmdBlitImage(cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -3036,6 +3146,8 @@ ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
              ANativeWindow_getWidth(window), ANativeWindow_getHeight(window));
     ZerofgBridge *b = new ZerofgBridge();
     b->config = *config;
+    normalize_display_config(&b->config.display_mode,
+                             &b->config.overscan_percent);
     b->window = window;
     b->width = width;
     b->height = height;
@@ -3072,11 +3184,13 @@ ZerofgBridge *zerofg_bridge_create(ANativeWindow *window,
         return nullptr;
     }
     ZFG_LOGI("zerofg_bridge_create: bridge created (%ux%u) fg mode %s "
-             "multiplier %.1fx phase %.3f strategy %s motion %s",
+             "multiplier %.1fx phase %.3f strategy %s motion %s "
+             "display_mode %d overscan %d%%",
              width, height, bridge_manual_mode(b) ? "manual" : "adaptive",
              bridge_multiplier_tenths(b) / 10.0, (double)bridge_phase(b),
              present_strategy_string(b->present_strategy),
-             b->motion_ok ? "on" : "off (adaptive always generates)");
+             b->motion_ok ? "on" : "off (adaptive always generates)",
+             b->config.display_mode, b->config.overscan_percent);
     return b;
 }
 
@@ -3181,6 +3295,20 @@ bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge) {
     if (!bridge) return false;
     std::lock_guard<std::mutex> lock(bridge->mutex);
     return bridge->config.enabled;
+}
+
+void zerofg_bridge_set_display_mode(ZerofgBridge *bridge, int display_mode,
+                                    int overscan_percent) {
+    if (!bridge) return;
+    normalize_display_config(&display_mode, &overscan_percent);
+    std::lock_guard<std::mutex> lock(bridge->mutex);
+    if (bridge->config.display_mode == display_mode &&
+        bridge->config.overscan_percent == overscan_percent)
+        return;
+    bridge->config.display_mode = display_mode;
+    bridge->config.overscan_percent = overscan_percent;
+    ZFG_LOGI("display mode updated live: mode %d overscan %d%%",
+             display_mode, overscan_percent);
 }
 
 ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
@@ -3447,11 +3575,15 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
                 if (bridge->motion_ok && bridge->adaptive_skipping) {
                     adaptive_skip = true;
                     bridge->timing.adaptive_skip_n++;
+                    bridge->cum_adaptive_skips++;
                 } else {
                     generate = true;
                 }
             }
-            if (generate) bridge->timing.gen_n++;
+            if (generate) {
+                bridge->timing.gen_n++;
+                bridge->cum_generate_decisions++;
+            }
         }
         if (have_pair && !bridge_manual_mode(bridge) && bridge->motion_ok) {
             record_motion(bridge, bridge->previous, slot, cmd, context_index);
@@ -3523,6 +3655,7 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
             } else {
                 bridge->stats.generated_frames_presented++;
                 bridge->last_output_deadline_us = s_deadline;
+                note_present_for_stats(bridge, s_present_us);
             }
             // R sat on screen from its present until S replaced it.
             // Deviation is measured against the scheduler step
@@ -3598,6 +3731,7 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         if (!r_dropped) {
             bridge->stats.real_frames_presented++;
             bridge->last_real_present_us = r_present_us;
+            note_present_for_stats(bridge, r_present_us);
             // Next deadline is taken from the actual output: the
             // deadline we paced to, or now for immediate presents
             // (adaptive skip / no-pair resync). If acquire blocked
@@ -3631,6 +3765,16 @@ ZerofgBridgeStatus zerofg_bridge_on_frame(ZerofgBridge *bridge,
         bridge->timing.arrival_present_sum += arrival_present;
         if (arrival_present > bridge->timing.arrival_present_max) {
             bridge->timing.arrival_present_max = arrival_present;
+        }
+        // Feature 7 HUD EMA (same arrival->present sample as the
+        // timing window, but recent-weighted and only for frames
+        // that actually presented).
+        if (!r_dropped) {
+            double sample_ms = arrival_present / 1000.0;
+            bridge->arrival_present_ema_ms =
+                bridge->arrival_present_ema_ms < 0.0
+                    ? sample_ms
+                    : 0.9 * bridge->arrival_present_ema_ms + 0.1 * sample_ms;
         }
         bridge->timing.frames++;
         if (bridge->timing.frames >= 300) {
@@ -3818,7 +3962,29 @@ ZerofgBridgeStatus zerofg_bridge_on_surface_changed(ZerofgBridge *bridge,
 }
 
 ZerofgBridgeStats zerofg_bridge_stats(const ZerofgBridge *bridge) {
-    if (!bridge) return ZerofgBridgeStats{};
+    ZerofgBridgeStats out = {};
+    out.arrival_to_present_ms = -1.0;
+    out.present_fps = -1.0;
+    out.adaptive_skip_percent = -1.0;
+    out.motion_value = -1.0;
+    if (!bridge) return out;
     std::lock_guard<std::mutex> lock(bridge->mutex);
-    return bridge->stats;
+    out = bridge->stats;
+    out.arrival_to_present_ms = bridge->arrival_present_ema_ms;
+    out.present_fps = bridge->present_interval_ema_us > 0.0
+        ? 1000000.0 / bridge->present_interval_ema_us
+        : -1.0;
+    // Cumulative adaptive skip share; Manual never motion-skips, so
+    // the value is not applicable there (not a misleading 0%).
+    uint64_t pair_decisions =
+        bridge->cum_generate_decisions + bridge->cum_adaptive_skips;
+    out.adaptive_skip_percent =
+        (!bridge_manual_mode(bridge) && pair_decisions > 0)
+            ? 100.0 * (double)bridge->cum_adaptive_skips /
+                  (double)pair_decisions
+            : -1.0;
+    out.motion_value = (bridge->motion_ok && bridge->motion_ema_valid)
+        ? (double)bridge->motion_ema
+        : -1.0;
+    return out;
 }

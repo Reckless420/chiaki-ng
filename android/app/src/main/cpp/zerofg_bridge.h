@@ -97,6 +97,13 @@ typedef struct ZerofgBridgeConfig {
                                  // Clamped in the bridge; 0 means 20 (2.0x).
                                  // Ignored in Adaptive (always 2.0x when
                                  // generating).
+    int display_mode;            // Present-blit display mode (feature 6):
+                                 // 0=Fit (letterbox), 1=Zoom (fill/crop),
+                                 // 2=Stretch (full extent), 3=Compact
+                                 // (Fit x 0.85). Anything else = Fit.
+    int overscan_percent;        // 80..130, scales the display-mode
+                                 // result about the centre. <= 0 means
+                                 // 100 (zero-initialised legacy config).
     // Optional session-log sink: every bridge log line (info + error,
     // with step and error code) is forwarded here in addition to
     // logcat, so a failure reason lands in Chiaki's session log file
@@ -180,6 +187,14 @@ ZerofgBridgeStatus zerofg_bridge_set_enabled(ZerofgBridge *bridge, bool enabled)
 // Thread-safe (locks the bridge mutex); NULL bridge reads as disabled.
 bool zerofg_bridge_is_enabled(const ZerofgBridge *bridge);
 
+// Update display mode / overscan on a live bridge (feature 6): the
+// Settings toggle applies mid-stream, so the next present blit uses
+// the new values. Thread-safe (locks the bridge mutex; the blit
+// reads the config under the same mutex in on_frame). Values are
+// normalised exactly as at creation. NULL bridge is a no-op.
+void zerofg_bridge_set_display_mode(ZerofgBridge *bridge, int display_mode,
+                                    int overscan_percent);
+
 // ---------------------------------------------------------------------------
 // Frame path — called from the decoder output thread (one thread only)
 // ---------------------------------------------------------------------------
@@ -227,6 +242,21 @@ typedef struct ZerofgBridgeStats {
     uint64_t last_generate_time_us;     // ZeroFG Interpolate + submit, last frame
     uint64_t max_generate_time_us;
     bool last_frame_was_scene_cut;      // ZeroFG detected a cut, showed the real frame whole
+    // Feature 7 HUD values, computed by zerofg_bridge_stats() from
+    // bridge EMAs/counters (not stored in the bridge's stats member).
+    // -1 = no data yet / not applicable.
+    double arrival_to_present_ms;  // EMA (alpha 0.1) of real-frame
+                                   // arrival -> present-queued time
+    double present_fps;            // 1 / EMA (alpha 0.1) of the
+                                   // interval between successive
+                                   // presents (generated + real)
+    double adaptive_skip_percent;  // cumulative adaptive skips /
+                                   // (generate decisions + adaptive
+                                   // skips) x 100; -1 in Manual mode
+                                   // or before the first pair
+    double motion_value;           // Adaptive motion EMA in [0,1];
+                                   // -1 when motion is unavailable or
+                                   // no sample since the last reset
 } ZerofgBridgeStats;
 
 // Thread-safe snapshot (locks the bridge mutex); NULL bridge = zeroes.

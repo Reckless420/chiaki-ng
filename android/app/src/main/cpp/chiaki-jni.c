@@ -416,6 +416,32 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetFrameGeneration)(JNIEnv *env, jobject o
 	android_chiaki_video_decoder_set_frame_generation(&session->video_decoder, enabled, (int)mode, (int)multiplier_tenths);
 }
 
+// Video options (features 2+6): called before sessionSetSurface at
+// connect. displayMode 0=Fit 1=Zoom 2=Stretch 3=Compact,
+// overscanPercent 80..130 (both clamped natively).
+JNIEXPORT void JNICALL JNI_FCN(sessionSetVideoOptions)(JNIEnv *env, jobject obj, jlong ptr, jboolean low_latency, jboolean picture_order, jint display_mode, jint overscan_percent)
+{
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	if(!session)
+		return;
+	android_chiaki_video_decoder_set_video_options(&session->video_decoder, low_latency, picture_order, (int)display_mode, (int)overscan_percent);
+}
+
+// Video stats (feature 7): DoubleArray(16), indices documented in
+// video-decoder.h. Safe to call any time; a null session returns
+// the no-data array (-1s/0s), never crashes.
+JNIEXPORT jdoubleArray JNICALL JNI_FCN(sessionGetVideoStats)(JNIEnv *env, jobject obj, jlong ptr)
+{
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	double values[16] = { 0, 0, -1, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, 0, 0, 0 };
+	if(session)
+		android_chiaki_video_decoder_get_stats(&session->video_decoder, values);
+	jdoubleArray r = E->NewDoubleArray(env, 16);
+	if(r)
+		E->SetDoubleArrayRegion(env, r, 0, 16, values);
+	return r;
+}
+
 JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject obj, jlong ptr, jobject controller_state_java)
 {
 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
