@@ -18,9 +18,18 @@ class StreamViewModel(val application: Application, val connectInfo: ConnectInfo
 
 	private var _session: StreamSession? = null
 	val input = StreamInput(application, preferences)
-	// Frame-gen settings are snapshotted here, at connect time.
+	// Frame-gen and decoder/display settings are snapshotted here, at
+	// connect time, like each other. Display mode/overscan can still
+	// be changed live from the in-stream toggle (setDisplayMode).
 	val session = StreamSession(connectInfo, logManager, preferences.logVerbose, preferences.frameGenerationEnabled,
-		preferences.frameGenerationMode.nativeValue, preferences.frameGenerationMultiplierTenths, input)
+		preferences.frameGenerationMode.nativeValue, preferences.frameGenerationMultiplierTenths,
+		preferences.lowLatencyDecoderEnabled, preferences.decoderPictureOrderEnabled,
+		preferences.displayMode.nativeValue, preferences.displayOverscanPercent, input)
+
+	// True when this connect snapshotted frame generation on: the
+	// native bridge then owns aspect + overscan and the layout stays
+	// full-screen (STRETCH).
+	val frameGenerationActive: Boolean get() = session.frameGenerationEnabled
 
 	private var _onScreenControlsEnabled = MutableLiveData<Boolean>(preferences.onScreenControlsEnabled)
 	val onScreenControlsEnabled: LiveData<Boolean> get() = _onScreenControlsEnabled
@@ -44,5 +53,13 @@ class StreamViewModel(val application: Application, val connectInfo: ConnectInfo
 	{
 		preferences.touchpadOnlyEnabled = enabled
 		_touchpadOnlyEnabled.value = enabled
+	}
+
+	// In-stream display toggle: persist the choice and apply it live
+	// (native bridge when frame generation is on, layout otherwise).
+	fun setDisplayMode(mode: Preferences.DisplayMode)
+	{
+		preferences.displayMode = mode
+		session.updateDisplayOptions(mode.nativeValue, preferences.displayOverscanPercent)
 	}
 }

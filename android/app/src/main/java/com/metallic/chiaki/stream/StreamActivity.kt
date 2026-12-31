@@ -34,6 +34,7 @@ import com.metallic.chiaki.touchcontrols.TouchpadOnlyFragment
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import java.util.Locale
 import kotlin.math.min
 
 private sealed class DialogContents
@@ -161,7 +162,17 @@ class StreamActivity : AppCompatActivity()
 			showOverlay()
 		}
 
-		binding.displayModeToggle.addOnButtonCheckedListener { _, _, _ ->
+		// Display mode is persisted: start the toggle on the saved
+		// choice (set before the listener, so this does not look
+		// like a user change), and save every later change. The
+		// change applies live: the native bridge re-applies aspect +
+		// overscan while frame generation owns the picture, and
+		// AspectRatioFrameLayout applies mode + overscan otherwise.
+		binding.displayModeToggle.check(TransformMode.buttonIdFor(viewModel.preferences.displayMode))
+		binding.displayModeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+			if(!isChecked)
+				return@addOnButtonCheckedListener
+			viewModel.setDisplayMode(TransformMode.fromButton(checkedId).displayMode)
 			adjustStreamViewAspect()
 			showOverlay()
 		}
@@ -209,6 +220,7 @@ class StreamActivity : AppCompatActivity()
 		super.onResume()
 		hideSystemUI()
 		viewModel.session.resume()
+		startStatsHud()
 		streamPointerCaptureWanted = true
 		requestStreamPointerCapture()
 	}
@@ -216,6 +228,7 @@ class StreamActivity : AppCompatActivity()
 	override fun onPause()
 	{
 		super.onPause()
+		stopStatsHud()
 		streamPointerCaptureWanted = false
 		binding.surfaceView.releasePointerCapture()
 		viewModel.input.clearCapturedTouchpad()
@@ -225,6 +238,7 @@ class StreamActivity : AppCompatActivity()
 	override fun onDestroy()
 	{
 		super.onDestroy()
+		stopStatsHud()
 		controlsJob?.cancel()
 	}
 
@@ -398,7 +412,138 @@ class StreamActivity : AppCompatActivity()
 	{
 		val videoProfile = viewModel.session.connectInfo.videoProfile
 		binding.aspectRatioLayout.aspectRatio = videoProfile.width.toFloat() / videoProfile.height.toFloat()
-		binding.aspectRatioLayout.mode = TransformMode.fromButton(binding.displayModeToggle.checkedButtonId)
+		if(viewModel.frameGenerationActive)
+		{
+			// Frame generation was snapshotted on for this connect:
+			// the native bridge owns aspect + overscan, so the
+			// layout stays full-screen and toggle changes go to
+			// the bridge live (see setDisplayMode).
+			binding.aspectRatioLayout.mode = TransformMode.STRETCH
+			binding.aspectRatioLayout.scalePercent = 100
+		}
+		else
+		{
+			binding.aspectRatioLayout.mode = TransformMode.fromButton(binding.displayModeToggle.checkedButtonId)
+			binding.aspectRatioLayout.scalePercent = viewModel.preferences.displayOverscanPercent
+		}
+	}
+
+	// --- Stats HUD -------------------------------------------------
+	// Polled about once a second, only while enabled in settings and
+	// the activity is resumed. Fail-open throughout: any error hides
+	// the HUD and polling stops, the stream is never touched.
+
+	private val statsHudHandler = Handler(Looper.getMainLooper())
+	private var statsHudActive = false
+	private var statsHudPrev: DoubleArray? = null
+	private var statsHudPrevTimeMs: Long = 0
+
+	private val statsHudRunnable = object: Runnable
+	{
+		override fun run()
+		{
+			if(!statsHudActive)
+				return
+			updateStatsHud()
+			if(statsHudActive)
+				statsHudHandler.postDelayed(this, 1000L)
+		}
+	}
+
+	private fun startStatsHud()
+	{
+		stopStatsHud()
+		if(!viewModel.preferences.statsHudEnabled)
+		{
+			binding.statsHud.isGone = true
+			return
+		}
+		statsHudPrev = null
+		statsHudActive = true
+		binding.statsHud.isVisible = true
+		binding.statsHud.text = "stats: waiting for stream"
+		statsHudHandler.post(statsHudRunnable)
+	}
+
+	private fun stopStatsHud()
+	{
+		statsHudActive = false
+		statsHudHandler.removeCallbacks(statsHudRunnable)
+		statsHudPrev = null
+		if(::binding.isInitialized)
+			binding.statsHud.isGone = true
+	}
+
+	private fun updateStatsHud()
+	{
+		try
+		{
+			val stats = viewModel.session.videoStats()
+			if(stats == null || stats.size < 16)
+			{
+				statsHudPrev = null
+				binding.statsHud.text = "stats: waiting for stream"
+				return
+			}
+			val nowMs = SystemClock.elapsedRealtime()
+			val prev = statsHudPrev
+			val dtSec = (nowMs - statsHudPrevTimeMs) / 1000.0
+			// Stream fps / bitrate from the cumulative decoded-frame
+			// and byte counters; first sample (or a counter reset on
+			// reconnect) has no rate yet.
+			var streamFps = -1.0
+			var mbps = -1.0
+			if(prev != null && dtSec > 0.1)
+			{
+				val decodedDelta = stats[4] - prev[4]
+				val bytesDelta = stats[7] - prev[7]
+				if(decodedDelta >= 0)
+					streamFps = decodedDelta / dtSec
+				if(bytesDelta >= 0)
+					mbps = bytesDelta * 8.0 / dtSec / 1000000.0
+			}
+			statsHudPrev = stats
+			statsHudPrevTimeMs = nowMs
+			binding.statsHud.text = formatStatsHud(stats, streamFps, mbps)
+			binding.statsHud.isVisible = true
+		}
+		catch(e: Exception)
+		{
+			// Fail-open: hide and stop polling, never break the stream.
+			stopStatsHud()
+		}
+	}
+
+	// stats layout: see Session.videoStats in Chiaki.kt. Unknown
+	// values (-1) render as "--".
+	private fun formatStatsHud(stats: DoubleArray, streamFps: Double, mbps: Double): String
+	{
+		fun num(value: Double, format: String) =
+			if(value < 0) "--" else String.format(Locale.US, format, value)
+		val codec = when(stats[2].toInt())
+		{
+			0 -> "H264"
+			1 -> "H265"
+			else -> "codec?"
+		}
+		val line1 = String.format(Locale.US, "%dx%d %s %sfps %sMbps lost %d rec %d",
+			stats[0].toInt(), stats[1].toInt(), codec,
+			num(streamFps, "%.0f"), num(mbps, "%.1f"),
+			stats[5].toLong(), stats[6].toLong())
+		val tier = when(stats[12].toInt())
+		{
+			2 -> "full"
+			1 -> "reduced"
+			0 -> "minimal"
+			else -> "--"
+		}
+		val line2 = String.format(Locale.US, "FG %s present %sfps latency %sms skip %s%% motion %s tier %s",
+			if(stats[13] > 0.5) "on" else "off",
+			num(stats[9], "%.0f"), num(stats[8], "%.0f"),
+			num(stats[10], "%.0f"), num(stats[11], "%.2f"), tier)
+		val line3 = String.format(Locale.US, "received %d decoded %d generated %d presented %d",
+			stats[3].toLong(), stats[4].toLong(), stats[14].toLong(), stats[15].toLong())
+		return "$line1\n$line2\n$line3"
 	}
 
 	private fun adjustStreamViewAspect() = adjustSurfaceViewAspect()
@@ -407,11 +552,13 @@ class StreamActivity : AppCompatActivity()
 	override fun onGenericMotionEvent(event: MotionEvent) = viewModel.input.onGenericMotionEvent(event) || super.onGenericMotionEvent(event)
 }
 
-enum class TransformMode
+enum class TransformMode(val displayMode: Preferences.DisplayMode)
 {
-	FIT,
-	STRETCH,
-	ZOOM;
+	FIT(Preferences.DisplayMode.FIT),
+	STRETCH(Preferences.DisplayMode.STRETCH),
+	ZOOM(Preferences.DisplayMode.ZOOM),
+	// Fit scaled to 85% (see AspectRatioFrameLayout).
+	COMPACT(Preferences.DisplayMode.COMPACT);
 
 	companion object
 	{
@@ -420,7 +567,17 @@ enum class TransformMode
 			{
 				R.id.display_mode_stretch_button -> STRETCH
 				R.id.display_mode_zoom_button -> ZOOM
+				R.id.display_mode_compact_button -> COMPACT
 				else -> FIT
+			}
+
+		fun buttonIdFor(displayMode: Preferences.DisplayMode)
+			= when(displayMode)
+			{
+				Preferences.DisplayMode.ZOOM -> R.id.display_mode_zoom_button
+				Preferences.DisplayMode.STRETCH -> R.id.display_mode_stretch_button
+				Preferences.DisplayMode.COMPACT -> R.id.display_mode_compact_button
+				Preferences.DisplayMode.FIT -> R.id.display_mode_normal_button
 			}
 	}
 }
@@ -439,6 +596,7 @@ class TextureViewTransform(private val videoProfile: ConnectVideoProfile, privat
 			TransformMode.STRETCH -> strechedResolution
 			TransformMode.ZOOM -> zoomedResolution
 			TransformMode.FIT -> normalResolution
+			TransformMode.COMPACT -> normalResolution.let { Resolution(it.width * 0.85f, it.height * 0.85f) }
 		}
 
 	private val strechedResolution get() = Resolution(viewWidth, viewHeight)
