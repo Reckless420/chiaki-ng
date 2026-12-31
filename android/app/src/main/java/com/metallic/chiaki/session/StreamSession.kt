@@ -21,8 +21,18 @@ data class StreamStateLoginPinRequest(val pinIncorrect: Boolean): StreamState()
 // frameGenerationMode is the bridge mode int (0 = Adaptive, 1 = Manual)
 // and frameGenerationMultiplierTenths the Manual cap in tenths
 // (15 = 1.5x .. 20 = 2.0x), both snapshotted at connect time.
-class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val frameGenerationEnabled: Boolean, val frameGenerationMode: Int, val frameGenerationMultiplierTenths: Int, val input: StreamInput)
+// lowLatencyDecoder / decoderPictureOrder are likewise snapshotted at
+// connect (the decoder reads them when it is created).
+// displayMode is the native display int (0 = Fit, 1 = Zoom,
+// 2 = Stretch, 3 = Compact) and displayOverscanPercent is 80..130;
+// those two can be updated live via updateDisplayOptions().
+class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, val logVerbose: Boolean, val frameGenerationEnabled: Boolean, val frameGenerationMode: Int, val frameGenerationMultiplierTenths: Int, val lowLatencyDecoder: Boolean, val decoderPictureOrder: Boolean, displayMode: Int, displayOverscanPercent: Int, val input: StreamInput)
 {
+	var displayMode: Int = displayMode
+		private set
+	var displayOverscanPercent: Int = displayOverscanPercent
+		private set
+
 	var session: Session? = null
 		private set
 
@@ -68,6 +78,10 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			// attached: the decoder only reads it when the codec is
 			// created. Takes effect on this connect.
 			session.setFrameGeneration(frameGenerationEnabled, frameGenerationMode, frameGenerationMultiplierTenths)
+			// Same ordering rule for the decoder/display options:
+			// before setSurface, so the decoder picks them up when
+			// the codec is created.
+			session.setVideoOptions(lowLatencyDecoder, decoderPictureOrder, displayMode, displayOverscanPercent)
 			session.start()
 			val surface = surface
 			if(surface != null)
@@ -150,5 +164,51 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	fun setLoginPin(pin: String)
 	{
 		session?.setLoginPin(pin)
+	}
+
+	// Live display-mode/overscan change from the in-stream toggle.
+	// The full option set is re-sent (decoder flags keep their
+	// connect-time snapshot values, so re-sending them is a no-op for
+	// the already-created decoder); the native bridge applies the new
+	// display mode/overscan when frame generation owns the picture,
+	// and AspectRatioFrameLayout applies them otherwise. Fail-open: a
+	// native hiccup here must never break the stream.
+	fun updateDisplayOptions(displayMode: Int, displayOverscanPercent: Int)
+	{
+		this.displayMode = displayMode
+		this.displayOverscanPercent = displayOverscanPercent.coerceIn(80, 130)
+		try
+		{
+			session?.setVideoOptions(lowLatencyDecoder, decoderPictureOrder, this.displayMode, this.displayOverscanPercent)
+		}
+		catch(e: Exception)
+		{
+			Log.w("StreamSession", "setVideoOptions failed", e)
+		}
+		catch(e: UnsatisfiedLinkError)
+		{
+			Log.w("StreamSession", "setVideoOptions unavailable", e)
+		}
+	}
+
+	// Stats snapshot for the HUD (see Session.videoStats for the
+	// layout), or null when there is no session. Fail-open: any
+	// native error reads as "no stats", never as a stream failure.
+	fun videoStats(): DoubleArray?
+	{
+		return try
+		{
+			session?.videoStats()
+		}
+		catch(e: Exception)
+		{
+			Log.w("StreamSession", "videoStats failed", e)
+			null
+		}
+		catch(e: UnsatisfiedLinkError)
+		{
+			Log.w("StreamSession", "videoStats unavailable", e)
+			null
+		}
 	}
 }
