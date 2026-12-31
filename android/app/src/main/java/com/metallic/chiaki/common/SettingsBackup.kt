@@ -232,7 +232,7 @@ fun importSettingsBackupFromUri(activity: Activity, uri: Uri, onImported: () -> 
 		for((rawKey, value) in settings)
 		{
 			val entry = (rawKey as? String)?.let { entriesByKey[it] }
-			val applier = entry?.applierFor(value)
+			val applier = entry?.applierFor?.invoke(value)
 			if(applier == null)
 				ignored++
 			else
