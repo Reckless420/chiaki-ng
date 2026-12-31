@@ -2,47 +2,51 @@
 <PreferenceScreen xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     xmlns:android="http://schemas.android.com/apk/res/android">
+
     <PreferenceCategory
-        app:key="category_general"
-        app:title="@string/preferences_category_title_general">
-        <Preference
-            app:key="registered_hosts"
-            tools:summary="@string/preferences_registered_hosts_summary"
-            app:summary=" "
-            app:title="@string/preferences_registered_hosts_title"
-            app:fragment="com.metallic.chiaki.settings.SettingsRegisteredHostsFragment"
-            app:icon="@drawable/ic_console_simple"/>
+        app:key="category_video"
+        app:title="@string/preferences_category_title_video">
+        <ListPreference
+            app:key="@string/preferences_resolution_key"
+            app:title="@string/preferences_resolution_title"
+            app:summary="%s"
+            app:icon="@drawable/ic_resolution"/>
+
+        <ListPreference
+            app:key="@string/preferences_fps_key"
+            app:title="@string/preferences_fps_title"
+            app:summary="%s"
+            app:icon="@drawable/ic_fps"/>
+
+        <EditTextPreference
+            app:key="@string/preferences_bitrate_key"
+            app:title="@string/preferences_bitrate_title"
+            app:icon="@drawable/ic_bitrate"/>
+
+        <ListPreference
+            app:key="@string/preferences_codec_key"
+            app:title="@string/preferences_codec_title"
+            app:summary="%s"
+            app:icon="@drawable/ic_codec"/>
 
         <SwitchPreference
-            app:key="@string/preferences_swap_cross_moon_key"
-            app:title="@string/preferences_swap_cross_moon_title"
-            app:summary="@string/preferences_swap_cross_moon_summary"
-            app:icon="@drawable/ic_gamepad" />
+            app:key="@string/preferences_low_latency_decoder_enabled_key"
+            app:title="@string/preferences_low_latency_decoder_enabled_title"
+            app:summary="@string/preferences_low_latency_decoder_enabled_summary"
+            app:defaultValue="true"
+            app:icon="@drawable/ic_fps" />
 
         <SwitchPreference
-            app:key="@string/preferences_rumble_enabled_key"
-            app:title="@string/preferences_rumble_enabled_title"
-            app:summary="@string/preferences_rumble_enabled_summary"
-            app:icon="@drawable/ic_rumble" />
+            app:key="@string/preferences_decoder_picture_order_enabled_key"
+            app:title="@string/preferences_decoder_picture_order_enabled_title"
+            app:summary="@string/preferences_decoder_picture_order_enabled_summary"
+            app:defaultValue="false"
+            app:icon="@drawable/ic_codec" />
+    </PreferenceCategory>
 
-        <SwitchPreference
-            app:key="@string/preferences_motion_enabled_key"
-            app:title="@string/preferences_motion_enabled_title"
-            app:summary="@string/preferences_motion_enabled_summary"
-            app:icon="@drawable/ic_motion" />
-
-        <SwitchPreference
-            app:key="@string/preferences_button_haptic_enabled_key"
-            app:title="@string/preferences_button_haptic_enabled_title"
-            app:summary="@string/preferences_button_haptic_enabled_summary"
-            app:icon="@drawable/ic_button_haptic" />
-
-        <SwitchPreference
-            app:key="@string/preferences_log_verbose_key"
-            app:title="@string/preferences_log_verbose_title"
-            app:summary="@string/preferences_log_verbose_summary"
-            app:icon="@drawable/ic_log" />
-
+    <PreferenceCategory
+        app:key="category_frame_generation"
+        app:title="@string/preferences_category_title_frame_generation">
         <SwitchPreference
             app:key="@string/preferences_frame_generation_enabled_key"
             app:title="@string/preferences_frame_generation_enabled_title"
@@ -72,39 +76,92 @@
             app:defaultValue="20"
             app:icon="@drawable/ic_fps" />
 
+        <SwitchPreference
+            app:key="@string/preferences_stats_hud_enabled_key"
+            app:title="@string/preferences_stats_hud_enabled_title"
+            app:summary="@string/preferences_stats_hud_enabled_summary"
+            app:defaultValue="false"
+            app:icon="@drawable/ic_log" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:key="category_display"
+        app:title="@string/preferences_category_title_display">
+        <!-- Entries/entryValues and the summary are set in
+             SettingsFragment, like Resolution/FPS/Codec. The same
+             choice is on the in-stream display toggle. -->
+        <ListPreference
+            app:key="@string/preferences_display_mode_key"
+            app:title="@string/preferences_display_mode_title"
+            app:defaultValue="fit"
+            app:icon="@drawable/ic_display_normal" />
+
+        <!-- Overscan percent (80..130, 100 = normal). Raw value is
+             hidden; SettingsFragment shows a % summary that follows
+             the slider (updatesContinuously). -->
+        <SeekBarPreference
+            app:key="@string/preferences_display_overscan_percent_key"
+            app:title="@string/preferences_display_overscan_title"
+            app:min="80"
+            android:max="130"
+            app:seekBarIncrement="1"
+            app:showSeekBarValue="false"
+            app:updatesContinuously="true"
+            app:defaultValue="100"
+            app:icon="@drawable/ic_display_zoom" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:key="category_controller"
+        app:title="@string/preferences_category_title_controller">
+        <SwitchPreference
+            app:key="@string/preferences_swap_cross_moon_key"
+            app:title="@string/preferences_swap_cross_moon_title"
+            app:summary="@string/preferences_swap_cross_moon_summary"
+            app:icon="@drawable/ic_gamepad" />
+
+        <SwitchPreference
+            app:key="@string/preferences_rumble_enabled_key"
+            app:title="@string/preferences_rumble_enabled_title"
+            app:summary="@string/preferences_rumble_enabled_summary"
+            app:icon="@drawable/ic_rumble" />
+
+        <SwitchPreference
+            app:key="@string/preferences_motion_enabled_key"
+            app:title="@string/preferences_motion_enabled_title"
+            app:summary="@string/preferences_motion_enabled_summary"
+            app:icon="@drawable/ic_motion" />
+
+        <SwitchPreference
+            app:key="@string/preferences_button_haptic_enabled_key"
+            app:title="@string/preferences_button_haptic_enabled_title"
+            app:summary="@string/preferences_button_haptic_enabled_summary"
+            app:icon="@drawable/ic_button_haptic" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:key="category_network_general"
+        app:title="@string/preferences_category_title_network_general">
+        <Preference
+            app:key="registered_hosts"
+            tools:summary="@string/preferences_registered_hosts_summary"
+            app:summary=" "
+            app:title="@string/preferences_registered_hosts_title"
+            app:fragment="com.metallic.chiaki.settings.SettingsRegisteredHostsFragment"
+            app:icon="@drawable/ic_console_simple"/>
+
         <Preference
             app:key="logs"
             app:summary="@string/preferences_logs_summary"
             app:title="@string/preferences_logs_title"
             app:fragment="com.metallic.chiaki.settings.SettingsLogsFragment"
             app:icon="@drawable/ic_log"/>
-    </PreferenceCategory>
 
-    <PreferenceCategory
-        app:key="category_stream"
-        app:title="@string/preferences_category_title_stream">
-        <ListPreference
-            app:key="@string/preferences_resolution_key"
-            app:title="@string/preferences_resolution_title"
-            app:summary="%s"
-            app:icon="@drawable/ic_resolution"/>
-
-        <ListPreference
-            app:key="@string/preferences_fps_key"
-            app:title="@string/preferences_fps_title"
-            app:summary="%s"
-            app:icon="@drawable/ic_fps"/>
-
-        <EditTextPreference
-            app:key="@string/preferences_bitrate_key"
-            app:title="@string/preferences_bitrate_title"
-            app:icon="@drawable/ic_bitrate"/>
-
-        <ListPreference
-            app:key="@string/preferences_codec_key"
-            app:title="@string/preferences_codec_title"
-            app:summary="%s"
-            app:icon="@drawable/ic_codec"/>
+        <SwitchPreference
+            app:key="@string/preferences_log_verbose_key"
+            app:title="@string/preferences_log_verbose_title"
+            app:summary="@string/preferences_log_verbose_summary"
+            app:icon="@drawable/ic_log" />
     </PreferenceCategory>
 
     <PreferenceCategory
