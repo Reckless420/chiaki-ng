@@ -14,10 +14,10 @@ import androidx.lifecycle.lifecycleScope
 import androidx.preference.*
 import com.metallic.chiaki.R
 import com.metallic.chiaki.common.Preferences
-import com.metallic.chiaki.common.exportAndShareAllSettings
+import com.metallic.chiaki.common.exportAndShareSettingsBackup
 import com.metallic.chiaki.common.ext.viewModelFactory
 import com.metallic.chiaki.common.getDatabase
-import com.metallic.chiaki.common.importSettingsFromUri
+import com.metallic.chiaki.common.importSettingsBackupFromUri
 
 class DataStore(val preferences: Preferences): PreferenceDataStore()
 {
@@ -29,6 +29,9 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.rumbleEnabledKey -> preferences.rumbleEnabled
 		preferences.motionEnabledKey -> preferences.motionEnabled
 		preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled
+		preferences.lowLatencyDecoderEnabledKey -> preferences.lowLatencyDecoderEnabled
+		preferences.decoderPictureOrderEnabledKey -> preferences.decoderPictureOrderEnabled
+		preferences.statsHudEnabledKey -> preferences.statsHudEnabled
 		else -> defValue
 	}
 
@@ -42,6 +45,9 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			preferences.rumbleEnabledKey -> preferences.rumbleEnabled = value
 			preferences.motionEnabledKey -> preferences.motionEnabled = value
 			preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value
+			preferences.lowLatencyDecoderEnabledKey -> preferences.lowLatencyDecoderEnabled = value
+			preferences.decoderPictureOrderEnabledKey -> preferences.decoderPictureOrderEnabled = value
+			preferences.statsHudEnabledKey -> preferences.statsHudEnabled = value
 		}
 	}
 
@@ -52,6 +58,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.bitrateKey -> preferences.bitrate?.toString() ?: ""
 		preferences.codecKey -> preferences.codec.value
 		preferences.frameGenerationModeKey -> preferences.frameGenerationMode.value
+		preferences.displayModeKey -> preferences.displayMode.value
 		else -> defValue
 	}
 
@@ -80,6 +87,11 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 				val mode = Preferences.FrameGenerationMode.values().firstOrNull { it.value == value } ?: return
 				preferences.frameGenerationMode = mode
 			}
+			preferences.displayModeKey ->
+			{
+				val mode = Preferences.DisplayMode.values().firstOrNull { it.value == value } ?: return
+				preferences.displayMode = mode
+			}
 		}
 	}
 
@@ -87,6 +99,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 	override fun getInt(key: String?, defValue: Int) = when(key)
 	{
 		preferences.frameGenerationMultiplierTenthsKey -> preferences.frameGenerationMultiplierTenths
+		preferences.displayOverscanPercentKey -> preferences.displayOverscanPercent
 		else -> defValue
 	}
 
@@ -95,6 +108,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		when(key)
 		{
 			preferences.frameGenerationMultiplierTenthsKey -> preferences.frameGenerationMultiplierTenths = value
+			preferences.displayOverscanPercentKey -> preferences.displayOverscanPercent = value
 		}
 	}
 }
@@ -161,6 +175,30 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 			}
 		}
 
+		preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_display_mode_key))?.let {
+			it.entryValues = Preferences.displayModeAll.map { mode -> mode.value }.toTypedArray()
+			it.entries = Preferences.displayModeAll.map { mode -> getString(mode.title) }.toTypedArray()
+			// Summary explains the picked mode in plain language;
+			// ListPreference notifies on change, so this re-reads.
+			it.summaryProvider = Preference.SummaryProvider<ListPreference> { pref ->
+				getString(when(pref.value)
+				{
+					Preferences.DisplayMode.ZOOM.value -> R.string.preferences_display_mode_summary_zoom
+					Preferences.DisplayMode.STRETCH.value -> R.string.preferences_display_mode_summary_stretch
+					Preferences.DisplayMode.COMPACT.value -> R.string.preferences_display_mode_summary_compact
+					else -> R.string.preferences_display_mode_summary_fit
+				})
+			}
+		}
+
+		preferenceScreen.findPreference<SeekBarPreference>(getString(R.string.preferences_display_overscan_percent_key))?.let {
+			// Summary shows the percent; the preference notifies on
+			// change (updatesContinuously), so it follows the slider.
+			it.summaryProvider = Preference.SummaryProvider<SeekBarPreference> { pref ->
+				getString(R.string.preferences_display_overscan_summary, pref.value)
+			}
+		}
+
 		preferenceScreen.findPreference<ListPreference>(getString(R.string.preferences_resolution_key))?.let {
 			it.entryValues = Preferences.resolutionAll.map { res -> res.value }.toTypedArray()
 			it.entries = Preferences.resolutionAll.map { res -> getString(res.title) }.toTypedArray()
@@ -206,7 +244,8 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 	private fun exportSettings()
 	{
 		val activity = activity ?: return
-		exportAndShareAllSettings(activity, lifecycleScope)
+		// Settings-only backup: no console keys, safe to share.
+		exportAndShareSettingsBackup(activity, lifecycleScope)
 	}
 
 	private fun importSettings()
@@ -223,8 +262,14 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 		if(requestCode == PICK_SETTINGS_JSON_REQUEST && resultCode == Activity.RESULT_OK)
 		{
 			val activity = activity ?: return
-			data?.data?.also {
-				importSettingsFromUri(activity, it, lifecycleScope)
+			data?.data?.also { uri ->
+				importSettingsBackupFromUri(activity, uri) {
+					// Values were applied behind the preference
+					// screen; recreate so every row and summary
+					// re-reads them (scroll position resets).
+					if(isAdded)
+						activity.recreate()
+				}
 			}
 		}
 	}
